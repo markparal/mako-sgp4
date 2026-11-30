@@ -13,8 +13,10 @@
 //! circular and equatorial orbits where the classical argument of perigee and
 //! node are not. This module also holds the conversions between equinoctial
 //! elements, the classical elements a TLE or OMM stores, and TEME states, the
-//! time helpers that place observations relative to the fit epoch, and the
-//! validation of the input.
+//! time helpers that place observations relative to the fit epoch, the
+//! validation of the input, the noise model, and the starting guess: the
+//! fixed-point loop and the candidates built from full states and from
+//! Gibbs/Herrick-Gibbs triples of positions.
 
 // ------------------
 // External Libraries
@@ -28,11 +30,11 @@ use core::fmt;
 // ------------------
 // Internal Libraries
 // ------------------
-use crate::common::{CoordinateFrame, Wgs};
+use crate::common::{CoordinateFrame, StateVector, WGS72, Wgs};
 use crate::gp::GenPerturbElementSet;
-use crate::linalg::{householder_qr, jacobi_svd, solve_lower};
+use crate::linalg::{damped_step, householder_qr, jacobi_svd, solve_lower, svd_project};
 use crate::math::{abs, atan2, cos, rem_euclid, sin, sqrt};
-use crate::sgp4::{Sgp4, Sgp4Error};
+use crate::sgp4::{Sgp4, Sgp4Error, init_sgp4, sgp4_prop_datetime, sgp4_prop_delta};
 use crate::time::{DateTime, Timezone, round_to_tle_epoch, utc2jday};
 
 // -------
@@ -276,11 +278,14 @@ pub struct FitResidual {
 
 /// A validated observation, ready for the noise model
 ///
-/// Built by [`validate_observation`]: the time as a split Julian date, the
-/// measurement in TEME, and a factor of the measurement noise (all zero
-/// without noise).
+/// Built by [`validate_observation`]: the time as given and as a split Julian
+/// date, the measurement in TEME, and a factor of the measurement noise (all
+/// zero without noise).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CheckedObservation {
+    /// Time as given, used as the epoch of a starting candidate built here
+    pub datetime: DateTime,
+
     /// Time as (Julian day, day fraction) from [`crate::utc2jday`]
     pub time: (f64, f64),
 
@@ -349,6 +354,99 @@ pub(crate) struct ClassicalElements {
 
     /// Mean anomaly \[degrees\]
     pub mean_anomaly: f64,
+}
+
+/// SGP4 mode flags held for the fit
+///
+/// The three flags an element set stores that switch SGP4 between branches.
+/// Algorithm step 3 of the fit plan records them from the starting guess at
+/// the fit epoch, and every iterate is held to them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ModeFlags {
+    /// Deep space (period of 225 minutes or more)
+    pub deep_space: bool,
+
+    /// Whole-day resonance
+    pub whole_day_resonance: bool,
+
+    /// Half-day resonance
+    pub half_day_resonance: bool,
+}
+
+/// Result of the fixed-point loop
+///
+/// Mean elements whose SGP4 state at their epoch reproduces a target state,
+/// with the propagator built from them.
+#[derive(Clone)]
+pub(crate) struct FixedPoint {
+    /// Mean equinoctial elements at the epoch, n the Kozai mean motion
+    pub elements: EquinoctialElements,
+
+    /// Retrograde factor of the elements, chosen from the target state
+    pub retrograde_factor: f64,
+
+    /// SGP4 initialized from the elements at the epoch
+    pub sgp4: Sgp4,
+
+    /// Mismatch q of the kept iterate; below 1 when the loop converged
+    pub mismatch: f64,
+}
+
+/// One starting candidate built from the data
+///
+/// A full state, or a state from a triple of positions, carried to the fit
+/// epoch by the fixed-point loop.
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    /// Elements and propagator at the fit epoch
+    pub guess: FixedPoint,
+
+    /// Input index of the source: the full state, or the triple's middle point
+    pub source: usize,
+
+    /// Input indices of every observation the candidate used
+    pub used: Vec<usize>,
+
+    /// Distance of the source from the fit epoch \[min\]
+    pub source_offset: f64,
+}
+
+/// Starting point of the Levenberg-Marquardt fit
+///
+/// The result of algorithm steps 2 and 3 of the fit plan, except the
+/// pre-screen of step 2.7: the starting elements, B*0, the held flags, and the
+/// noise model fixed for the fit.
+#[derive(Clone)]
+pub(crate) struct StartingGuess {
+    /// Mean equinoctial elements at the fit epoch, n the Kozai mean motion
+    pub elements: EquinoctialElements,
+
+    /// B*0, the starting B* and the center of the B* prior \[1/ER\]
+    pub bstar: f64,
+
+    /// Retrograde factor, held for the fit
+    pub retrograde_factor: f64,
+
+    /// Mode flags of the starting elements at the fit epoch, held for the fit
+    pub mode: ModeFlags,
+
+    /// Reference mean motion n0 of the noise model \[rad/min\]
+    pub n0: f64,
+
+    /// Noise factor L_j of every observation, in input order, built from n0
+    pub noise: Vec<NoiseFactor>,
+
+    /// SGP4 initialized from the starting elements at the fit epoch
+    pub sgp4: Sgp4,
+
+    /// Input index of the winning candidate's source; `None` with an
+    /// initial GP set
+    pub source: Option<usize>,
+
+    /// Normalized residual rho_j of every observation against the winning
+    /// candidate, in input order; `None` with an initial GP set, which is
+    /// not scored
+    pub scores: Option<Vec<f64>>,
 }
 
 // -----
@@ -744,6 +842,100 @@ const MODEL_ERROR_SIGMA: f64 = 1.0;
 /// sigma in km/s.
 const SECONDS_PER_MINUTE: f64 = 60.0;
 
+/// Position tolerance of the fixed-point loop \[km\]
+///
+/// The loop has converged when the SGP4 state at the epoch matches the target
+/// to within this in position and [`FIXED_POINT_TOL_VELOCITY`] in velocity.
+/// 10 micrometers, a few hundred times the roundoff of a GEO position, so the
+/// loop's own error is negligible against everything the fit later resolves.
+const FIXED_POINT_TOL_POSITION: f64 = 1e-8;
+
+/// Velocity tolerance of the fixed-point loop \[km/s\]
+///
+/// 10 nm/s, about the position tolerance times a LEO mean motion.
+const FIXED_POINT_TOL_VELOCITY: f64 = 1e-11;
+
+/// Trial steps allowed in one fixed-point loop
+///
+/// Every trial counts, including rejected ones, so damping can't loop
+/// forever. Where SGP4's periodic offset barely depends on the elements the
+/// loop gains about three digits per step and needs well under 10.
+const FIXED_POINT_MAX_TRIALS: usize = 50;
+
+/// Smallest step scale before the fixed-point loop resets its Jacobian
+///
+/// Six halvings without progress mean the Broyden estimate points the wrong
+/// way, as after a secant taken across an SGP4 branch switch; the loop then
+/// restarts from the identity with a full step.
+const FIXED_POINT_MIN_STEP_SCALE: f64 = 1.0 / 64.0;
+
+/// Smallest ratio of singular values of the fixed-point Jacobian estimate
+///
+/// Below this the Broyden step is not trusted and the identity step is used.
+const FIXED_POINT_MIN_CONDITION: f64 = 1e-10;
+
+/// Most starting candidates built from the data
+const MAX_CANDIDATES: usize = 3;
+
+/// Separation below which a triple uses Herrick-Gibbs instead of Gibbs \[rad\]
+///
+/// 3 degrees. Gibbs loses accuracy as the three positions become collinear,
+/// and Herrick-Gibbs, a Taylor series in time, as the arc grows.
+const TRIPLE_SWITCH_ANGLE: f64 = 3.0 * PI / 180.0;
+
+/// Largest total arc of a triple, theta_12 + theta_23 \[rad\]
+///
+/// 90 degrees, so each leg is below 45 degrees.
+const TRIPLE_SPAN_CAP: f64 = PI / 2.0;
+
+/// Coplanarity tolerance of a triple \[rad\]
+///
+/// 1 degree: the middle position must lie within this of the plane of the
+/// outer two.
+const TRIPLE_COPLANAR_TOLERANCE: f64 = PI / 180.0;
+
+/// Timing factor of a triple's legs
+///
+/// Each leg's time must be within this factor of theta/sqrt(mu/r^3), its
+/// circular-orbit estimate. The angular rate at apogee is 1/sqrt(1 - e) times
+/// slower than that estimate, so a factor of 3 covers e up to about 0.89. On
+/// a near-circular orbit a leg that wraps one orbit takes at least 5 times
+/// its estimate, because each leg is below 45 degrees, but near the apogee of
+/// a high-eccentricity orbit a wrapped leg can pass (2.7 times at e = 0.74).
+/// This check only screens legs cheaply; [`kepler_times_ok`] rejects wraps.
+const TRIPLE_TIMING_FACTOR: f64 = 3.0;
+
+/// Largest ratio of the legs of a balanced triple
+///
+/// In the first, strict pass over the middle points, the widest usable leg
+/// on one side must be within this factor of the widest on the other, so a
+/// middle point too near an end of the data is skipped, and the chosen legs
+/// must be within this factor of each other. The second pass, run only if
+/// the first leaves too few candidates, drops both limits.
+const TRIPLE_LEG_BALANCE: f64 = 2.0;
+
+/// Leg pairs tried per middle point
+///
+/// If a pair fails a check in [`triple_velocity`], the next-best pair with
+/// different outer points is tried, so one glitched outer point can't spoil
+/// every middle point near it.
+const TRIPLE_PAIRS_PER_MIDDLE: usize = 3;
+
+/// Relative tolerance of a triple's Kepler time of flight
+///
+/// Each leg's time along the orbit reconstructed from the triple must be
+/// within this fraction of the measured time. Noise-free SGP4 positions miss
+/// by about 0.1% (J2), and a leg that wraps an orbit by a large fraction of
+/// its measured time (18% for the closest wrap on an e = 0.74 orbit).
+const TRIPLE_TIME_OF_FLIGHT_TOLERANCE: f64 = 0.1;
+
+/// Bound on observed radii, as a multiple of their median, for the triple window
+///
+/// A gross radius error, such as a position in meters, would otherwise widen
+/// the time window of every middle point. 20 times the median covers the
+/// apogee of any orbit up to e = 0.9.
+const TRIPLE_RADIUS_BOUND: f64 = 20.0;
+
 // ---------
 // Functions
 // ---------
@@ -949,7 +1141,11 @@ pub(crate) fn validate_observation(
             }
         }
     };
-    Ok(CheckedObservation { time, measurement })
+    Ok(CheckedObservation {
+        datetime: obs.datetime,
+        time,
+        measurement,
+    })
 }
 
 /// Check that the observations can support a fit
@@ -1546,6 +1742,1287 @@ pub(crate) fn fit_epoch(
         }
     };
     round_to_tle_epoch(&chosen)
+}
+
+/// Starting guess of the fit
+///
+/// Algorithm steps 2 and 3 of the fit plan, except the pre-screen of step
+/// 2.7. With an initial GP set, its state at the fit epoch is the only
+/// candidate. Without one, [`data_candidates`] builds up to 3 independent
+/// candidates from the data, n0 is set from their mean motions, and the
+/// candidate with the lowest median normalized residual over every
+/// observation wins; on an exact tie the one whose source is nearer the
+/// epoch wins. A candidate SGP4 fails on at most observation times is dropped
+/// before n0 is set, since its median would be infinite whatever the weights.
+/// The mode flags and retrograde factor are recorded from the winner at the
+/// fit epoch.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `epoch` - The fit epoch, on the TLE grid
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `guess` - The starting guess
+///
+/// # Errors
+/// * [`FitError::Sgp4`] - If SGP4 rejects the initial GP set, can't propagate
+///   it to the epoch, or the epoch is not a valid date
+/// * [`FitError::StartingGuessFailed`] - If the fixed-point loop fails on the
+///   initial GP set's state, or no usable candidate can be built from the data
+pub(crate) fn starting_guess(
+    observations: &[CheckedObservation],
+    epoch: &DateTime,
+    opts: &FitOptions,
+) -> Result<StartingGuess, FitError> {
+    let wgs = opts.wgs.unwrap_or(WGS72);
+    let bstar = prior_center(opts);
+    let epoch_jd = utc2jday(epoch).map_err(|e| FitError::Sgp4(Sgp4Error::InvalidDateTime(e)))?;
+
+    // An initial GP set is the only candidate and isn't scored
+    if let Some(initial) = &opts.initial_guess {
+        let sgp4 = init_sgp4(initial, Some(&wgs)).map_err(FitError::Sgp4)?;
+        let state = sgp4_prop_datetime(&sgp4, epoch).map_err(FitError::Sgp4)?;
+        let guess = fixed_point(&state.position, &state.velocity, epoch, bstar, &wgs)
+            .ok_or(FitError::StartingGuessFailed)?;
+        let n0 = guess.elements.n;
+        return Ok(StartingGuess {
+            elements: guess.elements,
+            bstar,
+            retrograde_factor: guess.retrograde_factor,
+            mode: mode_flags(&guess.sgp4),
+            n0,
+            noise: noise_factors(observations, n0),
+            sgp4: guess.sgp4,
+            source: None,
+            scores: None,
+        });
+    }
+
+    // Propagate each candidate to every observation time, and drop those
+    // SGP4 fails on at most of them: their median rho would be infinite
+    // whatever n0 is, and LM can't start from them
+    let propagated: Vec<(Candidate, Vec<Option<StateVector>>)> =
+        data_candidates(observations, epoch, epoch_jd, bstar, &wgs)
+            .into_iter()
+            .map(|c| {
+                let states = propagated_states(&c.guess.sgp4, observations);
+                (c, states)
+            })
+            .filter(|(_, states)| mostly_propagated(states))
+            .collect();
+    if propagated.is_empty() {
+        return Err(FitError::StartingGuessFailed);
+    }
+
+    // n0 from the remaining candidates, so all are scored with the same weights
+    let motions: Vec<f64> = propagated.iter().map(|c| c.0.guess.elements.n).collect();
+    let n0 = median(&motions);
+    let noise = noise_factors(observations, n0);
+
+    // Score each candidate by its median rho over every observation
+    let scored: Vec<(Vec<f64>, f64, f64)> = propagated
+        .iter()
+        .map(|(c, states)| {
+            let scores = state_scores(observations, &noise, states);
+            let med = median(&scores);
+            (scores, med, c.source_offset)
+        })
+        .collect();
+    let ranking: Vec<(f64, f64)> = scored.iter().map(|s| (s.1, s.2)).collect();
+    let best = best_candidate(&ranking).ok_or(FitError::StartingGuessFailed)?;
+
+    let winner = &propagated[best].0;
+    Ok(StartingGuess {
+        elements: winner.guess.elements,
+        bstar,
+        retrograde_factor: winner.guess.retrograde_factor,
+        mode: mode_flags(&winner.guess.sgp4),
+        n0,
+        noise,
+        sgp4: winner.guess.sgp4.clone(),
+        source: Some(winner.source),
+        scores: Some(scored[best].0.clone()),
+    })
+}
+
+/// Center of the B* prior, B*0
+///
+/// Algorithm step 2.1 of the fit plan: `bstar_prior_center` if set, otherwise
+/// the initial GP set's B*, otherwise 0. It is also the starting B* of every
+/// candidate.
+///
+/// # Arguments
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `bstar0` - B*0 \[1/ER\]
+pub(crate) fn prior_center(opts: &FitOptions) -> f64 {
+    opts.bstar_prior_center
+        .or(opts.initial_guess.as_ref().map(|gp| gp.bstar))
+        .unwrap_or(0.0)
+}
+
+/// Mode flags of an initialized propagator
+///
+/// # Arguments
+/// * `sgp4` - The propagator
+///
+/// # Returns
+/// * `mode` - Its deep-space, whole-day and half-day resonance flags
+pub(crate) fn mode_flags(sgp4: &Sgp4) -> ModeFlags {
+    ModeFlags {
+        deep_space: sgp4.deep_space,
+        whole_day_resonance: sgp4.whole_day_resonance,
+        half_day_resonance: sgp4.half_day_resonance,
+    }
+}
+
+/// GP element set from mean equinoctial elements
+///
+/// Every field other than the epoch, B* and the orbital elements keeps its
+/// default; SGP4 doesn't read them.
+///
+/// # Arguments
+/// * `elements` - The mean equinoctial elements, n the Kozai mean motion
+/// * `f_r` - The retrograde factor the elements use, +1.0 or -1.0
+/// * `bstar` - B* \[1/ER\]
+/// * `epoch` - The epoch
+///
+/// # Returns
+/// * `gp` - The element set
+pub(crate) fn element_set(
+    elements: &EquinoctialElements,
+    f_r: f64,
+    bstar: f64,
+    epoch: &DateTime,
+) -> GenPerturbElementSet {
+    let ce = equinoctial_to_classical(elements, f_r);
+    GenPerturbElementSet {
+        epoch_datetime: *epoch,
+        bstar,
+        inclination: ce.inclination,
+        right_ascension_of_ascending_node: ce.right_ascension_of_ascending_node,
+        eccentricity: ce.eccentricity,
+        argument_of_perigee: ce.argument_of_perigee,
+        mean_anomaly: ce.mean_anomaly,
+        mean_motion: ce.mean_motion,
+        classification: 'U',
+        ..Default::default()
+    }
+}
+
+/// Mean elements whose SGP4 state at an epoch matches a target state
+///
+/// Algorithm step 2.4 of the fit plan. The loop solves e(x) = e_target, where
+/// e(x) is the osculating equinoctial elements of SGP4's state at the epoch
+/// from mean elements x, by Broyden's method. Starting from x_0 = e_target and
+/// a Jacobian estimate J = I, each step solves J*d = e_target - e(x_k) and
+/// tries x_k + s*d. With J = I that is the classical fixed-point step, which
+/// converges fast wherever SGP4's periodic offset barely depends on the
+/// elements; every trial SGP4 can evaluate, accepted or not, then updates J
+/// with its secant (rank one), so J learns where the offset does depend on
+/// them, as for the node vector of a near-equatorial deep-space orbit. The
+/// elements are scaled for J, n by the target's n, and the mean longitude
+/// difference is wrapped into (-pi, pi].
+///
+/// The loop has converged when the mismatch q, the larger of the position and
+/// velocity differences over [`FIXED_POINT_TOL_POSITION`] and
+/// [`FIXED_POINT_TOL_VELOCITY`], is below 1; it is checked before the first
+/// step. The step scale s halves after a trial that doesn't reduce q or that
+/// SGP4 can't evaluate, and doubles back toward 1 after one that does. When
+/// J is singular, or s falls below [`FIXED_POINT_MIN_STEP_SCALE`] after J has
+/// been updated, J is reset to I and s to 1, so a secant taken across an SGP4
+/// branch switch can't stall the loop; while J is still I, s keeps halving. After [`FIXED_POINT_MAX_TRIALS`] trials the iterate with the
+/// smallest q is kept. Each iterate uses whatever SGP4 branch its own elements
+/// select.
+///
+/// # Arguments
+/// * `r` - The target position \[km\]
+/// * `v` - The target velocity \[km/s\]
+/// * `epoch` - The epoch of the target state and of the elements
+/// * `bstar` - B* of every iterate \[1/ER\]
+/// * `wgs` - The Earth model
+///
+/// # Returns
+/// * `Some(result)` - The kept iterate, converged or not
+/// * `None` - If the target isn't an elliptical orbit, or SGP4 can't evaluate
+///   the starting iterate
+///
+/// # References
+/// - C. G. Broyden, "A Class of Methods for Solving Nonlinear Simultaneous
+///   Equations," *Mathematics of Computation* 19, 1965
+pub(crate) fn fixed_point(
+    r: &[f64; 3],
+    v: &[f64; 3],
+    epoch: &DateTime,
+    bstar: f64,
+    wgs: &Wgs,
+) -> Option<FixedPoint> {
+    let f_r = state_retrograde_factor(r, v);
+    let target = state_to_equinoctial(r, v, wgs.mu, f_r)?;
+    let scale = [target.n, 1.0, 1.0, 1.0, 1.0, 1.0];
+
+    // Scaled difference a - b, with the mean longitude difference wrapped
+    let difference = |a: &EquinoctialElements, b: &EquinoctialElements| -> [f64; 6] {
+        let (a, b) = (element_vector(a), element_vector(b));
+        core::array::from_fn(|k| {
+            let d = a[k] - b[k];
+            let d = if k == 5 { wrap_pi(d) } else { d };
+            d / scale[k]
+        })
+    };
+
+    // Initialize SGP4 from an iterate and compare its state with the target
+    let evaluate = |x: EquinoctialElements| -> Option<(FixedPoint, EquinoctialElements)> {
+        if element_vector(&x).iter().any(|c| !c.is_finite()) {
+            return None;
+        }
+        let sgp4 = init_sgp4(&element_set(&x, f_r, bstar, epoch), Some(wgs)).ok()?;
+        let state = sgp4_prop_delta(&sgp4, 0.0).ok()?;
+        let osculating = state_to_equinoctial(&state.position, &state.velocity, wgs.mu, f_r)?;
+        let dr = norm(&core::array::from_fn(|k| state.position[k] - r[k]));
+        let dv = norm(&core::array::from_fn(|k| state.velocity[k] - v[k]));
+        let mismatch = (dr / FIXED_POINT_TOL_POSITION).max(dv / FIXED_POINT_TOL_VELOCITY);
+        let result = FixedPoint {
+            elements: x,
+            retrograde_factor: f_r,
+            sgp4,
+            mismatch,
+        };
+        Some((result, osculating))
+    };
+
+    let (mut best, mut osculating) = evaluate(target)?;
+    let mut jacobian = diagonal([1.0; 6]);
+    let mut learned = false;
+    let mut step_scale = 1.0;
+    for _ in 0..FIXED_POINT_MAX_TRIALS {
+        if best.mismatch < 1.0 {
+            break;
+        }
+        let gap = difference(&target, &osculating);
+        let direction = match broyden_step(&jacobian, &gap) {
+            Some(d) => d,
+            None => {
+                jacobian = diagonal([1.0; 6]);
+                learned = false;
+                step_scale = 1.0;
+                gap
+            }
+        };
+
+        // Trial step, scaled back to elements
+        let dx: [f64; 6] = core::array::from_fn(|k| step_scale * direction[k]);
+        let x = element_vector(&best.elements);
+        let mut trial = vector_elements(&core::array::from_fn(|k| x[k] + dx[k] * scale[k]));
+        trial.lambda = rem_euclid(trial.lambda, 2.0 * PI);
+
+        match evaluate(trial) {
+            Some((result, osc)) => {
+                // Every evaluated trial measures how e responds to the step
+                learned |= broyden_update(&mut jacobian, &dx, &difference(&osc, &osculating));
+                if result.mismatch < best.mismatch {
+                    best = result;
+                    osculating = osc;
+                    step_scale = (2.0 * step_scale).min(1.0);
+                } else {
+                    step_scale *= 0.5;
+                }
+            }
+            None => step_scale *= 0.5,
+        }
+        // Restart from the identity only if J has learned something since
+        // the last restart; otherwise keep damping the identity step
+        if step_scale < FIXED_POINT_MIN_STEP_SCALE && learned {
+            jacobian = diagonal([1.0; 6]);
+            learned = false;
+            step_scale = 1.0;
+        }
+    }
+    Some(best)
+}
+
+/// Newton step from a Jacobian estimate
+///
+/// Solves J*d = g by [`jacobi_svd`].
+///
+/// # Arguments
+/// * `jacobian` - The Jacobian estimate J
+/// * `gap` - The right-hand side g
+///
+/// # Returns
+/// * `Some(d)` - The step
+/// * `None` - If J is singular to [`FIXED_POINT_MIN_CONDITION`] or the step
+///   isn't finite
+fn broyden_step(jacobian: &[[f64; 6]; 6], gap: &[f64; 6]) -> Option<[f64; 6]> {
+    let svd = jacobi_svd(jacobian);
+    // Written as a positive test so a NaN singular value also counts as singular
+    let well_conditioned = svd.sigma[5] > FIXED_POINT_MIN_CONDITION * svd.sigma[0];
+    if !well_conditioned {
+        return None;
+    }
+    let step = damped_step(&svd, &svd_project(&svd, gap), 0.0);
+    step.iter().all(|x| x.is_finite()).then_some(step)
+}
+
+/// Broyden's rank-one update of a Jacobian estimate
+///
+/// J <- J + (de - J*dx)*dx^T/(dx^T*dx), the smallest change to J that maps
+/// the step dx to the observed change de. A zero or non-finite step, or an
+/// update that would make any entry non-finite, leaves J unchanged.
+///
+/// # Arguments
+/// * `jacobian` - The Jacobian estimate J, updated in place
+/// * `dx` - The step taken
+/// * `de` - The change it caused
+///
+/// # Returns
+/// * `updated` - True if J was changed
+fn broyden_update(jacobian: &mut [[f64; 6]; 6], dx: &[f64; 6], de: &[f64; 6]) -> bool {
+    let dx_sq: f64 = dx.iter().map(|x| x * x).sum();
+    if !dx_sq.is_finite() || dx_sq == 0.0 {
+        return false;
+    }
+    let mut updated = *jacobian;
+    for (row, de_i) in updated.iter_mut().zip(de) {
+        let predicted: f64 = row.iter().zip(dx).map(|(j, x)| j * x).sum();
+        let factor = (de_i - predicted) / dx_sq;
+        for (j, x) in row.iter_mut().zip(dx) {
+            *j += factor * x;
+        }
+    }
+    if updated.iter().flatten().any(|x| !x.is_finite()) {
+        return false;
+    }
+    *jacobian = updated;
+    true
+}
+
+/// Equinoctial elements as a vector
+///
+/// # Arguments
+/// * `elements` - The elements
+///
+/// # Returns
+/// * `x` - (n, a_f, a_g, chi, psi, lambda)
+fn element_vector(elements: &EquinoctialElements) -> [f64; 6] {
+    [
+        elements.n,
+        elements.a_f,
+        elements.a_g,
+        elements.chi,
+        elements.psi,
+        elements.lambda,
+    ]
+}
+
+/// Equinoctial elements from a vector
+///
+/// # Arguments
+/// * `x` - (n, a_f, a_g, chi, psi, lambda)
+///
+/// # Returns
+/// * `elements` - The elements
+fn vector_elements(x: &[f64; 6]) -> EquinoctialElements {
+    EquinoctialElements {
+        n: x[0],
+        a_f: x[1],
+        a_g: x[2],
+        chi: x[3],
+        psi: x[4],
+        lambda: x[5],
+    }
+}
+
+/// Wrap an angle into (-pi, pi]
+///
+/// An angle already in range is returned as is, because the shift by pi
+/// would round a small angle to a multiple of the spacing of floats near pi
+/// (about 4e-16).
+///
+/// # Arguments
+/// * `angle` - The angle \[rad\]
+///
+/// # Returns
+/// * `wrapped` - The angle in (-pi, pi] \[rad\]
+fn wrap_pi(angle: f64) -> f64 {
+    if angle > -PI && angle <= PI {
+        angle
+    } else {
+        PI - rem_euclid(PI - angle, 2.0 * PI)
+    }
+}
+
+/// Fixed-point result at the fit epoch for a state at another time
+///
+/// Algorithm step 2.4 of the fit plan, for a source state not at the epoch:
+/// run [`fixed_point`] at the state's time, propagate the result to the
+/// epoch, and run it again there. A state exactly at the epoch needs only
+/// the second loop.
+///
+/// # Arguments
+/// * `r` - The source position \[km\]
+/// * `v` - The source velocity \[km/s\]
+/// * `source` - The source time, as given
+/// * `source_jd` - The source time as (Julian day, day fraction)
+/// * `epoch` - The fit epoch
+/// * `epoch_jd` - The fit epoch as (Julian day, day fraction)
+/// * `bstar` - B*0 \[1/ER\]
+/// * `wgs` - The Earth model
+///
+/// # Returns
+/// * `Some(result)` - The fixed-point result at the fit epoch
+/// * `None` - If either loop fails or SGP4 can't propagate to the epoch
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn guess_at_epoch(
+    r: &[f64; 3],
+    v: &[f64; 3],
+    source: &DateTime,
+    source_jd: (f64, f64),
+    epoch: &DateTime,
+    epoch_jd: (f64, f64),
+    bstar: f64,
+    wgs: &Wgs,
+) -> Option<FixedPoint> {
+    if minutes_since_epoch(epoch_jd, source_jd) == 0.0 {
+        return fixed_point(r, v, epoch, bstar, wgs);
+    }
+    let first = fixed_point(r, v, source, bstar, wgs)?;
+    let state = sgp4_prop_datetime(&first.sgp4, epoch).ok()?;
+    fixed_point(&state.position, &state.velocity, epoch, bstar, wgs)
+}
+
+/// Starting candidates built from the data
+///
+/// Algorithm steps 2.2 and 2.3 of the fit plan, without an initial GP set.
+/// Full states at distinct times come first, in the order of
+/// [`state_order`]; then triples of positions from [`triple_options`] and
+/// [`triple_velocity`], until there are [`MAX_CANDIDATES`]. Middle points are
+/// tried with the least stated position noise first, then nearest the epoch:
+/// first in a strict pass that wants wide, balanced legs, then, if that
+/// leaves too few candidates, in a relaxed pass that takes any pair of legs
+/// in the same method's range. Each middle point tries up to
+/// [`TRIPLE_PAIRS_PER_MIDDLE`] pairs. Each source is carried to the epoch by
+/// [`guess_at_epoch`]; a source whose loop fails is dropped and the next one
+/// tried. No observation is used by more than one candidate, so one glitch
+/// can spoil at most one.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `epoch` - The fit epoch
+/// * `epoch_jd` - The fit epoch as (Julian day, day fraction)
+/// * `bstar` - B*0 \[1/ER\]
+/// * `wgs` - The Earth model
+///
+/// # Returns
+/// * `candidates` - Up to [`MAX_CANDIDATES`] candidates, possibly none
+pub(crate) fn data_candidates(
+    observations: &[CheckedObservation],
+    epoch: &DateTime,
+    epoch_jd: (f64, f64),
+    bstar: f64,
+    wgs: &Wgs,
+) -> Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut available = alloc::vec![true; observations.len()];
+    let offset = |j: usize| abs(minutes_since_epoch(epoch_jd, observations[j].time));
+
+    // Full states at distinct times
+    for j in state_order(observations, epoch_jd) {
+        if candidates.len() == MAX_CANDIDATES {
+            return candidates;
+        }
+        let obs = &observations[j];
+        let repeated = candidates
+            .iter()
+            .any(|c| minutes_since_epoch(observations[c.source].time, obs.time) == 0.0);
+        let CheckedMeasurement::State {
+            position, velocity, ..
+        } = obs.measurement
+        else {
+            continue;
+        };
+        if repeated {
+            continue;
+        }
+        let guess = guess_at_epoch(
+            &position,
+            &velocity,
+            &obs.datetime,
+            obs.time,
+            epoch,
+            epoch_jd,
+            bstar,
+            wgs,
+        );
+        if let Some(guess) = guess {
+            available[j] = false;
+            candidates.push(Candidate {
+                guess,
+                source: j,
+                used: alloc::vec![j],
+                source_offset: offset(j),
+            });
+        }
+    }
+    if candidates.len() == MAX_CANDIDATES || observations.is_empty() {
+        return candidates;
+    }
+
+    // Triples of positions, middle points with the least stated position
+    // noise first, then nearest the epoch
+    let mut by_time: Vec<usize> = (0..observations.len()).collect();
+    by_time.sort_by(|&a, &b| {
+        minutes_since_epoch(observations[b].time, observations[a].time).total_cmp(&0.0)
+    });
+    let mut rank = alloc::vec![0; observations.len()];
+    for (k, &j) in by_time.iter().enumerate() {
+        rank[j] = k;
+    }
+    let mut middles: Vec<(f64, f64, usize)> = (0..observations.len())
+        .map(|j| (position_noise(&observations[j].measurement), offset(j), j))
+        .collect();
+    middles.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let window = triple_window(observations, wgs.mu);
+
+    // A strict pass for wide, balanced legs around central middle points,
+    // then a relaxed one if that leaves too few candidates
+    for balanced in [true, false] {
+        for &(_, _, m) in &middles {
+            if candidates.len() == MAX_CANDIDATES {
+                return candidates;
+            }
+            if !available[m] {
+                continue;
+            }
+            let options = triple_options(
+                observations,
+                &by_time,
+                rank[m],
+                &available,
+                wgs.mu,
+                window,
+                balanced,
+            );
+            for triple in options {
+                let Some(guess) = triple_guess(observations, triple, epoch, epoch_jd, bstar, wgs)
+                else {
+                    continue;
+                };
+                for j in triple {
+                    available[j] = false;
+                }
+                candidates.push(Candidate {
+                    guess,
+                    source: m,
+                    used: triple.to_vec(),
+                    source_offset: offset(m),
+                });
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+/// Fixed-point result at the fit epoch for a triple of positions
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `triple` - Input indices of the triple, in time order
+/// * `epoch` - The fit epoch
+/// * `epoch_jd` - The fit epoch as (Julian day, day fraction)
+/// * `bstar` - B*0 \[1/ER\]
+/// * `wgs` - The Earth model
+///
+/// # Returns
+/// * `Some(result)` - The result from [`guess_at_epoch`] for the middle state
+/// * `None` - If [`triple_velocity`] rejects the triple or the loop fails
+fn triple_guess(
+    observations: &[CheckedObservation],
+    triple: [usize; 3],
+    epoch: &DateTime,
+    epoch_jd: (f64, f64),
+    bstar: f64,
+    wgs: &Wgs,
+) -> Option<FixedPoint> {
+    let [r1, r2, r3] = triple.map(|j| observed_position(&observations[j].measurement));
+    let seconds = |a: usize, b: usize| {
+        minutes_since_epoch(observations[a].time, observations[b].time) * SECONDS_PER_MINUTE
+    };
+    let v2 = triple_velocity(
+        &r1,
+        &r2,
+        &r3,
+        seconds(triple[0], triple[1]),
+        seconds(triple[1], triple[2]),
+        wgs.mu,
+    )?;
+    let middle = &observations[triple[1]];
+    guess_at_epoch(
+        &r2,
+        &v2,
+        &middle.datetime,
+        middle.time,
+        epoch,
+        epoch_jd,
+        bstar,
+        wgs,
+    )
+}
+
+/// Order in which full states become candidates
+///
+/// Algorithm step 2.2 of the fit plan: least stated position noise first (the
+/// trace of the position block of the measurement-noise covariance, 0
+/// without noise), then nearest the epoch, then input order.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `epoch_jd` - The fit epoch as (Julian day, day fraction)
+///
+/// # Returns
+/// * `order` - Input indices of the full states, in candidate order
+pub(crate) fn state_order(observations: &[CheckedObservation], epoch_jd: (f64, f64)) -> Vec<usize> {
+    let mut keyed: Vec<(f64, f64, usize)> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(j, obs)| match obs.measurement {
+            CheckedMeasurement::State { .. } => Some((
+                position_noise(&obs.measurement),
+                abs(minutes_since_epoch(epoch_jd, obs.time)),
+                j,
+            )),
+            CheckedMeasurement::Position { .. } => None,
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    keyed.into_iter().map(|k| k.2).collect()
+}
+
+/// Stated position noise of a measurement
+///
+/// The trace of the position block of the measurement-noise covariance,
+/// F*F^T, which orders candidate sources; 0 without measurement noise.
+///
+/// # Arguments
+/// * `measurement` - The checked measurement
+///
+/// # Returns
+/// * `trace` - The trace \[km^2\]
+fn position_noise(measurement: &CheckedMeasurement) -> f64 {
+    let rows: &[[f64; 6]] = match measurement {
+        CheckedMeasurement::State { sensor_factor, .. } => &sensor_factor[..3],
+        CheckedMeasurement::Position { sensor_factor, .. } => {
+            return sensor_factor.iter().flatten().map(|f| f * f).sum();
+        }
+    };
+    rows.iter().flatten().map(|f| f * f).sum()
+}
+
+/// Position of a measurement
+///
+/// # Arguments
+/// * `measurement` - The checked measurement
+///
+/// # Returns
+/// * `r` - Its position \[km\]
+fn observed_position(measurement: &CheckedMeasurement) -> [f64; 3] {
+    match measurement {
+        CheckedMeasurement::State { position, .. }
+        | CheckedMeasurement::Position { position, .. } => *position,
+    }
+}
+
+/// Largest time between a triple's points that can pass the timing check
+///
+/// A leg below half the span cap at a mean radius of at most r passes
+/// [`leg_timing_ok`] only within [`TRIPLE_TIMING_FACTOR`] times
+/// (cap/2)/sqrt(mu/r^3), so points further apart in time need not be
+/// examined. r is the largest observed radius, but at most
+/// [`TRIPLE_RADIUS_BOUND`] times the median, so one gross radius error can't
+/// make every middle point scan the whole data set.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `window` - The largest leg time \[min\]
+fn triple_window(observations: &[CheckedObservation], mu: f64) -> f64 {
+    let radii: Vec<f64> = observations
+        .iter()
+        .map(|obs| norm(&observed_position(&obs.measurement)))
+        .collect();
+    let r_max = radii.iter().copied().fold(0.0, f64::max);
+    let r = r_max.min(TRIPLE_RADIUS_BOUND * median(&radii));
+    let rate = sqrt(mu / (r * r * r));
+    TRIPLE_TIMING_FACTOR * (TRIPLE_SPAN_CAP / 2.0) / rate / SECONDS_PER_MINUTE
+}
+
+/// Triples to try around a middle point, best first
+///
+/// Algorithm step 2.3.1 of the fit plan. The usable legs on each side are the
+/// available points within the time window whose separation from the middle
+/// point is below half of [`TRIPLE_SPAN_CAP`] and whose time passes
+/// [`leg_timing_ok`]. In the balanced pass, a middle point whose widest
+/// usable leg on one side is more than [`TRIPLE_LEG_BALANCE`] times the
+/// widest on the other sits too near an end of the data and gets no triple.
+/// The pairs of legs come from [`leg_pairs`].
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `by_time` - Input indices sorted by time
+/// * `rank` - Position of the middle point in `by_time`
+/// * `available` - Whether each observation may still be used
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+/// * `window` - The largest leg time to examine, from [`triple_window`] \[min\]
+/// * `balanced` - True for the strict pass
+///
+/// # Returns
+/// * `triples` - Up to [`TRIPLE_PAIRS_PER_MIDDLE`] triples as input indices
+///   [first, middle, last] in time order, best first; possibly none
+///
+/// # Panics
+/// * If `rank` is outside `by_time`
+pub(crate) fn triple_options(
+    observations: &[CheckedObservation],
+    by_time: &[usize],
+    rank: usize,
+    available: &[bool],
+    mu: f64,
+    window: f64,
+    balanced: bool,
+) -> Vec<[usize; 3]> {
+    let middle = by_time[rank];
+    let t2 = observations[middle].time;
+    let r2 = observed_position(&observations[middle].measurement);
+
+    // Usable legs on one side, scanning outward from the middle point
+    let legs = |side: &mut dyn Iterator<Item = &usize>| -> Vec<(usize, f64)> {
+        let mut found = Vec::new();
+        for &j in side {
+            let minutes = abs(minutes_since_epoch(t2, observations[j].time));
+            if minutes > window {
+                break;
+            }
+            if !available[j] || minutes == 0.0 {
+                continue;
+            }
+            let r = observed_position(&observations[j].measurement);
+            let theta = separation(&r, &r2);
+            let seconds = minutes * SECONDS_PER_MINUTE;
+            if theta < TRIPLE_SPAN_CAP / 2.0 && leg_timing_ok(&r, &r2, theta, seconds, mu) {
+                found.push((j, theta));
+            }
+        }
+        found
+    };
+    let left = legs(&mut by_time[..rank].iter().rev());
+    let right = legs(&mut by_time[rank + 1..].iter());
+    if left.is_empty() || right.is_empty() {
+        return Vec::new();
+    }
+    if balanced {
+        let widest = |side: &[(usize, f64)]| side.iter().map(|leg| leg.1).fold(0.0, f64::max);
+        let (wide_left, wide_right) = (widest(&left), widest(&right));
+        if wide_left.max(wide_right) > TRIPLE_LEG_BALANCE * wide_left.min(wide_right) {
+            return Vec::new();
+        }
+    }
+    leg_pairs(&left, &right, balanced)
+        .into_iter()
+        .map(|(first, last)| [first, middle, last])
+        .collect()
+}
+
+/// Best pairs of legs around a middle point
+///
+/// A pair must have both legs in the same method's range (both at least
+/// [`TRIPLE_SWITCH_ANGLE`] for Gibbs, or both below it for Herrick-Gibbs),
+/// and, if balanced, legs within [`TRIPLE_LEG_BALANCE`] of each other. Pairs
+/// are ranked by their shorter leg, longest first, because the wider spread
+/// reduces the effect of noise; then by the ratio of their legs, nearest 1
+/// first. Each left leg is paired with the right leg that ranks best with it,
+/// found by binary search, and the chosen pairs have distinct outer points.
+///
+/// # Arguments
+/// * `left` - Usable legs before the middle point, as (input index,
+///   separation \[rad\]), nearest in time first
+/// * `right` - Usable legs after it, likewise
+/// * `balanced` - True to limit the ratio of the legs
+///
+/// # Returns
+/// * `pairs` - Up to [`TRIPLE_PAIRS_PER_MIDDLE`] pairs (first, last) of input
+///   indices, best first
+fn leg_pairs(left: &[(usize, f64)], right: &[(usize, f64)], balanced: bool) -> Vec<(usize, usize)> {
+    let limit = if balanced {
+        TRIPLE_LEG_BALANCE
+    } else {
+        f64::INFINITY
+    };
+
+    // Right legs in each method's range, by separation; the sort is stable,
+    // so equal separations stay nearest in time first
+    let mut gibbs_legs: Vec<(usize, f64)> = Vec::new();
+    let mut close_legs: Vec<(usize, f64)> = Vec::new();
+    for &leg in right {
+        if leg.1 >= TRIPLE_SWITCH_ANGLE {
+            gibbs_legs.push(leg);
+        } else {
+            close_legs.push(leg);
+        }
+    }
+    gibbs_legs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    close_legs.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    // For each left leg: the shortest right leg at least as long, which keeps
+    // the left leg as the shorter one; otherwise the longest right leg below it
+    let mut ranked: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
+    for (order, &(first, theta_l)) in left.iter().enumerate() {
+        let side = if theta_l >= TRIPLE_SWITCH_ANGLE {
+            &gibbs_legs
+        } else {
+            &close_legs
+        };
+        let at = side.partition_point(|leg| leg.1 < theta_l);
+        let longer = side.get(at).filter(|leg| leg.1 <= limit * theta_l);
+        let shorter = at
+            .checked_sub(1)
+            .map(|k| &side[k])
+            .filter(|leg| theta_l <= limit * leg.1);
+        if let Some(&(last, theta_r)) = longer.or(shorter) {
+            let (short, long) = (theta_l.min(theta_r), theta_l.max(theta_r));
+            ranked.push((short, long / short, first, last, order));
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.4.cmp(&b.4))
+    });
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (_, _, first, last, _) in ranked {
+        if pairs.len() == TRIPLE_PAIRS_PER_MIDDLE {
+            break;
+        }
+        if pairs.iter().all(|&(f, l)| f != first && l != last) {
+            pairs.push((first, last));
+        }
+    }
+    pairs
+}
+
+/// Velocity at the middle of three positions
+///
+/// Algorithm steps 2.3.2 to 2.3.5 of the fit plan. The triple must pass four
+/// checks: consistent direction (r1 x r2 and r2 x r3 point the same way),
+/// coplanarity (r2 within [`TRIPLE_COPLANAR_TOLERANCE`] of the plane of r1
+/// and r3), the span cap (theta_12 + theta_23 below [`TRIPLE_SPAN_CAP`]),
+/// and timing ([`leg_timing_ok`] on each leg). Then Gibbs gives the velocity
+/// if both legs are at least [`TRIPLE_SWITCH_ANGLE`], Herrick-Gibbs if both
+/// are below it, and a triple with one leg on each side is skipped. Last,
+/// the orbit through r2 with that velocity must reach r1 and r3 in the
+/// measured times ([`kepler_times_ok`]), which rejects legs that wrap an
+/// orbit.
+///
+/// # Arguments
+/// * `r1` - The first position \[km\]
+/// * `r2` - The middle position \[km\]
+/// * `r3` - The last position \[km\]
+/// * `dt21` - Time from the first to the middle position, positive \[s\]
+/// * `dt32` - Time from the middle to the last position, positive \[s\]
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `Some(v2)` - The velocity at r2 \[km/s\]
+/// * `None` - If a check fails or the velocity isn't finite
+pub(crate) fn triple_velocity(
+    r1: &[f64; 3],
+    r2: &[f64; 3],
+    r3: &[f64; 3],
+    dt21: f64,
+    dt32: f64,
+    mu: f64,
+) -> Option<[f64; 3]> {
+    if dot(&cross(r1, r2), &cross(r2, r3)) <= 0.0 {
+        return None;
+    }
+    let n13 = cross(r1, r3);
+    let n13_norm = norm(&n13);
+    if n13_norm == 0.0 || abs(dot(&n13, r2)) >= sin(TRIPLE_COPLANAR_TOLERANCE) * n13_norm * norm(r2)
+    {
+        return None;
+    }
+    let theta12 = separation(r1, r2);
+    let theta23 = separation(r2, r3);
+    if theta12 + theta23 >= TRIPLE_SPAN_CAP
+        || !leg_timing_ok(r1, r2, theta12, dt21, mu)
+        || !leg_timing_ok(r2, r3, theta23, dt32, mu)
+    {
+        return None;
+    }
+    let v2 = if theta12 >= TRIPLE_SWITCH_ANGLE && theta23 >= TRIPLE_SWITCH_ANGLE {
+        gibbs(r1, r2, r3, mu)?
+    } else if theta12 < TRIPLE_SWITCH_ANGLE && theta23 < TRIPLE_SWITCH_ANGLE {
+        herrick_gibbs(r1, r2, r3, dt21, dt32, mu)
+    } else {
+        return None;
+    };
+    (all_finite(&v2) && kepler_times_ok(r1, r2, r3, &v2, dt21, dt32, mu)).then_some(v2)
+}
+
+/// Angle between two positions
+///
+/// Uses atan2(|a x b|, a . b), which keeps precision at small angles, where
+/// acos of the normalized dot product does not.
+///
+/// # Arguments
+/// * `a` - The first position \[km\]
+/// * `b` - The second position \[km\]
+///
+/// # Returns
+/// * `theta` - The angle, in [0, pi] \[rad\]
+fn separation(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    atan2(norm(&cross(a, b)), dot(a, b))
+}
+
+/// Whether a leg's time fits its separation
+///
+/// Algorithm step 2.3.4 of the fit plan. Separations come from geometry
+/// alone, so two positions one orbit plus 10 degrees apart look like
+/// positions 10 degrees apart. The leg's time must be within
+/// [`TRIPLE_TIMING_FACTOR`] of theta/sqrt(mu/r^3), with r the mean radius of
+/// its two points.
+///
+/// # Arguments
+/// * `a` - One end of the leg \[km\]
+/// * `b` - The other end \[km\]
+/// * `theta` - The separation of a and b \[rad\]
+/// * `dt` - The time between them, positive \[s\]
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `ok` - True if the time is within the factor of its estimate
+fn leg_timing_ok(a: &[f64; 3], b: &[f64; 3], theta: f64, dt: f64, mu: f64) -> bool {
+    let r_mean = 0.5 * (norm(a) + norm(b));
+    let estimate = theta / sqrt(mu / (r_mean * r_mean * r_mean));
+    dt > 0.0 && dt * TRIPLE_TIMING_FACTOR >= estimate && dt <= TRIPLE_TIMING_FACTOR * estimate
+}
+
+/// Whether a triple's legs take their measured times on its own orbit
+///
+/// The two-body orbit through r2 with velocity v2 is the triple's
+/// reconstructed orbit. The mean anomaly of each position on it, from its
+/// angle to the eccentricity vector in the orbit plane, gives the forward
+/// time of flight from r1 to r2 and from r2 to r3, which must be within
+/// [`TRIPLE_TIME_OF_FLIGHT_TOLERANCE`] of the measured times. A leg that
+/// wraps an orbit differs by a large part of a period, even where its
+/// separation and circular-orbit estimate pass [`leg_timing_ok`], and a
+/// triple whose velocity points backward has times near a full period. For a
+/// near-circular orbit the angles are measured from r2 instead of the
+/// eccentricity vector, which changes nothing but the reference.
+///
+/// # Arguments
+/// * `r1` - The first position \[km\]
+/// * `r2` - The middle position \[km\]
+/// * `r3` - The last position \[km\]
+/// * `v2` - The velocity at r2 \[km/s\]
+/// * `dt21` - Measured time from the first to the middle position \[s\]
+/// * `dt32` - Measured time from the middle to the last position \[s\]
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `ok` - True if the orbit is an ellipse and both times agree
+fn kepler_times_ok(
+    r1: &[f64; 3],
+    r2: &[f64; 3],
+    r3: &[f64; 3],
+    v2: &[f64; 3],
+    dt21: f64,
+    dt32: f64,
+    mu: f64,
+) -> bool {
+    let r2_norm = norm(r2);
+    let inv_a = 2.0 / r2_norm - dot(v2, v2) / mu;
+    let h = cross(r2, v2);
+    let h_norm = norm(&h);
+    // Written as positive tests so NaN also fails them
+    let ellipse = inv_a > 0.0;
+    if !ellipse || h_norm == 0.0 {
+        return false;
+    }
+    let n = sqrt(mu * inv_a * inv_a * inv_a);
+
+    // Reference direction in the plane: the eccentricity vector, or r2 for a
+    // near-circular orbit
+    let vxh = cross(v2, &h);
+    let e_vec: [f64; 3] = core::array::from_fn(|k| vxh[k] / mu - r2[k] / r2_norm);
+    let e = norm(&e_vec);
+    let bound = e < 1.0;
+    if !bound {
+        return false;
+    }
+    let reference: [f64; 3] = if e > 1e-8 {
+        core::array::from_fn(|k| e_vec[k] / e)
+    } else {
+        core::array::from_fn(|k| r2[k] / r2_norm)
+    };
+    let h_hat: [f64; 3] = core::array::from_fn(|k| h[k] / h_norm);
+    let mean_anomaly = |r: &[f64; 3]| {
+        let nu = atan2(dot(&cross(&reference, r), &h_hat), dot(&reference, r));
+        let ea = 2.0 * atan2(sqrt(1.0 - e) * sin(nu / 2.0), sqrt(1.0 + e) * cos(nu / 2.0));
+        ea - e * sin(ea)
+    };
+    let (m1, m2, m3) = (mean_anomaly(r1), mean_anomaly(r2), mean_anomaly(r3));
+    let tof21 = rem_euclid(m2 - m1, 2.0 * PI) / n;
+    let tof32 = rem_euclid(m3 - m2, 2.0 * PI) / n;
+    abs(tof21 - dt21) <= TRIPLE_TIME_OF_FLIGHT_TOLERANCE * dt21
+        && abs(tof32 - dt32) <= TRIPLE_TIME_OF_FLIGHT_TOLERANCE * dt32
+}
+
+/// Gibbs method: velocity at the middle of three coplanar positions
+///
+/// Exact for a two-body orbit, and accurate when the positions are well
+/// separated. For three points on a conic with its focus at the origin,
+/// N = p*D with p > 0, and D points along the orbit normal r1 x r2; if
+/// either sign is wrong, as when a glitch puts r2 inside the chord from r1 to
+/// r3, no such conic exists and the method returns nothing.
+///
+/// # Arguments
+/// * `r1` - The first position \[km\]
+/// * `r2` - The middle position \[km\]
+/// * `r3` - The last position \[km\]
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `Some(v2)` - The velocity at r2 \[km/s\]
+/// * `None` - If the positions are degenerate (N or D is zero) or lie on no
+///   conic about the origin (N . D or D . (r1 x r2) not positive)
+///
+/// # References
+/// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php), Algorithm 54
+fn gibbs(r1: &[f64; 3], r2: &[f64; 3], r3: &[f64; 3], mu: f64) -> Option<[f64; 3]> {
+    let (m1, m2, m3) = (norm(r1), norm(r2), norm(r3));
+    let z12 = cross(r1, r2);
+    let z23 = cross(r2, r3);
+    let z31 = cross(r3, r1);
+    let n: [f64; 3] = core::array::from_fn(|k| m1 * z23[k] + m2 * z31[k] + m3 * z12[k]);
+    let d: [f64; 3] = core::array::from_fn(|k| z12[k] + z23[k] + z31[k]);
+    let s: [f64; 3] =
+        core::array::from_fn(|k| (m2 - m3) * r1[k] + (m3 - m1) * r2[k] + (m1 - m2) * r3[k]);
+    let nd = norm(&n) * norm(&d);
+    if nd == 0.0 || dot(&n, &d) <= 0.0 || dot(&d, &z12) <= 0.0 {
+        return None;
+    }
+    let lg = sqrt(mu / nd);
+    let b = cross(&d, r2);
+    Some(core::array::from_fn(|k| lg / m2 * b[k] + lg * s[k]))
+}
+
+/// Herrick-Gibbs method: velocity at the middle of three close positions
+///
+/// A Taylor series in time, accurate for small separations, where Gibbs
+/// loses precision.
+///
+/// # Arguments
+/// * `r1` - The first position \[km\]
+/// * `r2` - The middle position \[km\]
+/// * `r3` - The last position \[km\]
+/// * `dt21` - Time from the first to the middle position, positive \[s\]
+/// * `dt32` - Time from the middle to the last position, positive \[s\]
+/// * `mu` - The gravitational parameter \[km^3/s^2\]
+///
+/// # Returns
+/// * `v2` - The velocity at r2 \[km/s\]
+///
+/// # References
+/// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php), Algorithm 55
+fn herrick_gibbs(
+    r1: &[f64; 3],
+    r2: &[f64; 3],
+    r3: &[f64; 3],
+    dt21: f64,
+    dt32: f64,
+    mu: f64,
+) -> [f64; 3] {
+    let dt31 = dt21 + dt32;
+    let cube = |r: &[f64; 3]| {
+        let m = norm(r);
+        m * m * m
+    };
+    let c1 = -dt32 * (1.0 / (dt21 * dt31) + mu / (12.0 * cube(r1)));
+    let c2 = (dt32 - dt21) * (1.0 / (dt21 * dt32) + mu / (12.0 * cube(r2)));
+    let c3 = dt21 * (1.0 / (dt32 * dt31) + mu / (12.0 * cube(r3)));
+    core::array::from_fn(|k| c1 * r1[k] + c2 * r2[k] + c3 * r3[k])
+}
+
+/// SGP4 states at every observation time
+///
+/// # Arguments
+/// * `sgp4` - The propagator, with its epoch at the fit epoch
+/// * `observations` - The checked observations
+///
+/// # Returns
+/// * `states` - The state at each observation time, in input order, or
+///   `None` where SGP4 fails
+pub(crate) fn propagated_states(
+    sgp4: &Sgp4,
+    observations: &[CheckedObservation],
+) -> Vec<Option<StateVector>> {
+    observations
+        .iter()
+        .map(|obs| {
+            let tau = minutes_since_epoch((sgp4.jd0, sgp4.jdfrac0), obs.time);
+            sgp4_prop_delta(sgp4, tau).ok()
+        })
+        .collect()
+}
+
+/// Whether SGP4 succeeded at enough observation times for a finite median
+///
+/// The median of rho is infinite when SGP4 fails at the middle observation
+/// once the scores are sorted, whatever the weights.
+///
+/// # Arguments
+/// * `states` - The propagated states, `None` where SGP4 failed
+///
+/// # Returns
+/// * `usable` - True if the median of rho over these states is finite
+fn mostly_propagated(states: &[Option<StateVector>]) -> bool {
+    let failed: Vec<f64> = states
+        .iter()
+        .map(|s| if s.is_some() { 0.0 } else { f64::INFINITY })
+        .collect();
+    median(&failed).is_finite()
+}
+
+/// Normalized residuals of every observation against propagated states
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `noise` - The noise factor of each observation, in the same order
+/// * `states` - The propagated state at each observation time, `None` where
+///   SGP4 failed
+///
+/// # Returns
+/// * `scores` - rho_j for each observation, in input order; infinity where
+///   SGP4 failed
+///
+/// # Panics
+/// * If a noise factor's kind doesn't match its observation's measurement
+fn state_scores(
+    observations: &[CheckedObservation],
+    noise: &[NoiseFactor],
+    states: &[Option<StateVector>],
+) -> Vec<f64> {
+    observations
+        .iter()
+        .zip(noise)
+        .zip(states)
+        .map(|((obs, l), state)| match state {
+            Some(state) => observation_score(&obs.measurement, l, state),
+            None => f64::INFINITY,
+        })
+        .collect()
+}
+
+/// Normalized residual of one observation against a propagated state
+///
+/// # Arguments
+/// * `measurement` - The checked measurement
+/// * `l` - Its noise factor
+/// * `state` - The propagated state at the observation time
+///
+/// # Returns
+/// * `rho` - The normalized residual of observed minus computed; infinity if
+///   it isn't finite, as from overflow with extreme values, so it can never
+///   pass a cutoff test
+///
+/// # Panics
+/// * If the noise factor's kind doesn't match the measurement
+fn observation_score(
+    measurement: &CheckedMeasurement,
+    l: &NoiseFactor,
+    state: &StateVector,
+) -> f64 {
+    let rho = match (measurement, l) {
+        (
+            CheckedMeasurement::State {
+                position, velocity, ..
+            },
+            NoiseFactor::State(l),
+        ) => {
+            let y: [f64; 6] = core::array::from_fn(|k| {
+                if k < 3 {
+                    position[k] - state.position[k]
+                } else {
+                    velocity[k - 3] - state.velocity[k - 3]
+                }
+            });
+            normalized_residual(l, &y)
+        }
+        (CheckedMeasurement::Position { position, .. }, NoiseFactor::Position(l)) => {
+            let y: [f64; 3] = core::array::from_fn(|k| position[k] - state.position[k]);
+            normalized_residual(l, &y)
+        }
+        _ => panic!("a noise factor matches its measurement"),
+    };
+    if rho.is_finite() { rho } else { f64::INFINITY }
+}
+
+/// Median of a list of values
+///
+/// The mean of the middle two for an even count. Infinities sort last, so a
+/// few infinite values don't decide the median.
+///
+/// # Arguments
+/// * `values` - The values, none NaN
+///
+/// # Returns
+/// * `median` - The median, or infinity for an empty list
+pub(crate) fn median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::INFINITY;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * sorted[mid - 1] + 0.5 * sorted[mid]
+    }
+}
+
+/// Index of the winning candidate
+///
+/// The lowest finite median rho wins; on an exact tie the source nearer the
+/// epoch, then the earlier candidate, so results are reproducible.
+///
+/// # Arguments
+/// * `ranking` - (median rho, source offset from the epoch) of each candidate
+///
+/// # Returns
+/// * `Some(index)` - The winning candidate
+/// * `None` - If no candidate has a finite median
+pub(crate) fn best_candidate(ranking: &[(f64, f64)]) -> Option<usize> {
+    ranking
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.0.is_finite())
+        .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|(index, _)| index)
 }
 
 /// Wrap an angle into [0, 360)
@@ -2855,5 +4332,1331 @@ mod tests {
                 assert_eq!(*x, 0.0, "entry ({i}, {j}) above the diagonal");
             }
         }
+    }
+
+    /// Orekit cross-check TLEs O1 to O5 (fit plan, Validation)
+    ///
+    /// The element sets of Orekit's TLE generation tests, used as data only;
+    /// no Orekit code is used.
+    ///
+    /// # References
+    /// - [Orekit](https://www.orekit.org), Apache License 2.0:
+    ///   `FixedPointTleGenerationAlgorithmTest` and
+    ///   `LeastSquaresTleGenerationAlgorithmTest`
+    const OREKIT_TLES: [(&str, &str); 5] = [
+        (
+            "1 31135U 07013A   11003.00000000  .00000816  00000+0  47577-4 0    11",
+            "2 31135   2.4656 183.9084 0021119 236.4164  60.4567 15.10546832    15",
+        ),
+        (
+            "1 27508U 02040A   12021.25695307 -.00000113  00000-0  10000-3 0  7326",
+            "2 27508   0.0571 356.7800 0005033 344.4621 218.7816  1.00271798 34501",
+        ),
+        (
+            "1 25544U 98067A   21035.14486477  .00001026  00000-0  26816-4 0  9998",
+            "2 25544  51.6455 280.7636 0002243 335.6496 186.1723 15.48938788267977",
+        ),
+        (
+            "1 05709U 71116A   21105.62692147  .00000088  00000-0  00000-0 0  9999",
+            "2 05709  10.8207 310.3659 0014139  71.9531 277.0561  0.99618926100056",
+        ),
+        (
+            "1 33153U 08034A   21327.46310733 -.00000207  00000+0  00000+0 0  9990",
+            "2 33153   0.0042  20.7353 0003042 213.9370 323.2156  1.00270917 48929",
+        ),
+    ];
+
+    /// Day of year in 2024 at which every synthetic truth has its epoch (1 March, 12:00)
+    const TRUTH_DAY: f64 = 61.5;
+
+    /// A time in 2024 from a fractional day of year
+    ///
+    /// # Arguments
+    /// * `doy` - The day of year, 1.0 at the start of 1 January
+    ///
+    /// # Returns
+    /// * `datetime` - The UTC time
+    ///
+    /// # Panics
+    /// * If the day is out of range
+    fn day(doy: f64) -> DateTime {
+        crate::time::dayofyr2utc(2024, doy).expect("valid day of year")
+    }
+
+    /// Truth propagator from an Orekit TLE, with its epoch moved to [`TRUTH_DAY`]
+    ///
+    /// # Arguments
+    /// * `case` - Index into [`OREKIT_TLES`]
+    ///
+    /// # Returns
+    /// * `truth` - The propagator
+    ///
+    /// # Panics
+    /// * If the TLE doesn't parse or initialize
+    fn truth(case: usize) -> Sgp4 {
+        let (line1, line2) = OREKIT_TLES[case];
+        let mut gp = crate::gp::from_tle_lines(line1, line2, None)
+            .expect("valid TLE")
+            .gp;
+        gp.epoch_datetime = day(TRUTH_DAY);
+        init_sgp4(&gp, None).expect("valid elements")
+    }
+
+    /// Molniya-type truth at [`TRUTH_DAY`]: 12-hour, e = 0.74, half-day resonant
+    ///
+    /// # Returns
+    /// * `truth` - The propagator
+    ///
+    /// # Panics
+    /// * If the elements don't initialize
+    fn molniya() -> Sgp4 {
+        let gp = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 2.006,
+            eccentricity: 0.74,
+            inclination: 63.4,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 270.0,
+            mean_anomaly: 5.0,
+            bstar: 1e-4,
+            classification: 'U',
+            ..Default::default()
+        };
+        init_sgp4(&gp, None).expect("valid elements")
+    }
+
+    /// Observation of a truth propagator at a time
+    ///
+    /// # Arguments
+    /// * `truth` - The truth propagator
+    /// * `doy` - The observation time, as a 2024 day of year
+    /// * `with_velocity` - True for a full state, false for a position
+    ///
+    /// # Returns
+    /// * `obs` - The noise-free observation
+    ///
+    /// # Panics
+    /// * If SGP4 can't propagate to the time
+    fn observe(truth: &Sgp4, doy: f64, with_velocity: bool) -> FitObservation {
+        let datetime = day(doy);
+        let state = sgp4_prop_datetime(truth, &datetime).expect("propagates");
+        let measurement = if with_velocity {
+            FitMeasurement::State {
+                frame: CoordinateFrame::TEME,
+                position: state.position,
+                velocity: state.velocity,
+                noise: None,
+            }
+        } else {
+            FitMeasurement::Position {
+                frame: CoordinateFrame::TEME,
+                position: state.position,
+                noise: None,
+            }
+        };
+        new_fit_observation(datetime, measurement)
+    }
+
+    /// Observations of a truth every `step` minutes from a start time
+    ///
+    /// # Arguments
+    /// * `truth` - The truth propagator
+    /// * `start` - The first time, as a 2024 day of year
+    /// * `step` - Minutes between observations
+    /// * `count` - The number of observations
+    /// * `with_velocity` - True for full states, false for positions
+    ///
+    /// # Returns
+    /// * `observations` - The noise-free observations, in time order
+    fn observe_every(
+        truth: &Sgp4,
+        start: f64,
+        step: f64,
+        count: usize,
+        with_velocity: bool,
+    ) -> Vec<FitObservation> {
+        (0..count)
+            .map(|k| {
+                observe(
+                    truth,
+                    start + k as f64 * step / MINUTES_PER_DAY,
+                    with_velocity,
+                )
+            })
+            .collect()
+    }
+
+    /// Add an offset to an observation's position
+    ///
+    /// # Arguments
+    /// * `obs` - The observation
+    /// * `dr` - The offset \[km\]
+    fn glitch_position(obs: &mut FitObservation, dr: [f64; 3]) {
+        match &mut obs.measurement {
+            FitMeasurement::State { position, .. } | FitMeasurement::Position { position, .. } => {
+                for k in 0..3 {
+                    position[k] += dr[k];
+                }
+            }
+        }
+    }
+
+    /// Fit epoch and checked observations, as `fit_gp` will build them
+    ///
+    /// # Arguments
+    /// * `observations` - The observations
+    /// * `opts` - The fit options
+    ///
+    /// # Returns
+    /// * `(checked, epoch, epoch_jd)` - The checked observations and the fit epoch
+    ///
+    /// # Panics
+    /// * If the input is invalid
+    fn prepare(
+        observations: &[FitObservation],
+        opts: &FitOptions,
+    ) -> (Vec<CheckedObservation>, DateTime, (f64, f64)) {
+        let checked = validate_input(observations, opts).expect("valid input");
+        let times: Vec<DateTime> = observations.iter().map(|obs| obs.datetime).collect();
+        let epoch = fit_epoch(&times, opts.epoch.as_ref()).expect("valid epoch");
+        (checked, epoch, utc2jday(&epoch).unwrap())
+    }
+
+    /// Starting guess for a set of observations
+    ///
+    /// # Arguments
+    /// * `observations` - The observations
+    /// * `opts` - The fit options
+    ///
+    /// # Returns
+    /// * `result` - The starting guess or its error
+    fn guess(
+        observations: &[FitObservation],
+        opts: &FitOptions,
+    ) -> Result<StartingGuess, FitError> {
+        let (checked, epoch, _) = prepare(observations, opts);
+        starting_guess(&checked, &epoch, opts)
+    }
+
+    /// Starting candidates built from a set of observations
+    ///
+    /// # Arguments
+    /// * `observations` - The observations
+    /// * `opts` - The fit options
+    ///
+    /// # Returns
+    /// * `candidates` - The candidates from [`data_candidates`]
+    fn candidates(observations: &[FitObservation], opts: &FitOptions) -> Vec<Candidate> {
+        let (checked, epoch, epoch_jd) = prepare(observations, opts);
+        data_candidates(&checked, &epoch, epoch_jd, prior_center(opts), &WGS72)
+    }
+
+    /// Options with a user epoch
+    ///
+    /// # Arguments
+    /// * `doy` - The epoch, as a 2024 day of year
+    ///
+    /// # Returns
+    /// * `opts` - Default options with the epoch set
+    fn epoch_opts(doy: f64) -> FitOptions {
+        FitOptions {
+            epoch: Some(day(doy)),
+            ..FitOptions::default()
+        }
+    }
+
+    /// Distance between the positions of two propagators at a time
+    ///
+    /// # Arguments
+    /// * `a` - The first propagator
+    /// * `b` - The second propagator
+    /// * `datetime` - The time
+    ///
+    /// # Returns
+    /// * `d` - The position difference \[km\]
+    ///
+    /// # Panics
+    /// * If either can't propagate
+    fn distance(a: &Sgp4, b: &Sgp4, datetime: &DateTime) -> f64 {
+        let sa = sgp4_prop_datetime(a, datetime).expect("propagates");
+        let sb = sgp4_prop_datetime(b, datetime).expect("propagates");
+        norm(&core::array::from_fn(|k| sa.position[k] - sb.position[k]))
+    }
+
+    /// The fixed-point loop recovers the Orekit cases
+    ///
+    /// O1 to O4 come back from their state at epoch within the Orekit
+    /// fixed-point tolerances, and the hard case O5 converges to the same root
+    /// as its TLE.
+    ///
+    /// # Panics
+    /// * If an element is off by more than the tolerance, or O5 doesn't
+    ///   converge to its TLE's elements
+    #[test]
+    fn test_fixed_point_orekit() {
+        // Orekit's relative tolerances for O1 and O2; O3 and O4 reproduce
+        // their TLE lines in Orekit, which the 1e-8 here is well inside
+        let tolerances = [5.2e-9, 9.2e-8, 1e-8, 1e-8];
+        for (case, tol) in tolerances.iter().enumerate() {
+            let (line1, line2) = OREKIT_TLES[case];
+            let tle = crate::gp::from_tle_lines(line1, line2, None).unwrap();
+            let epoch = tle.gp.epoch_datetime;
+            let state = sgp4_prop_delta(&tle, 0.0).unwrap();
+            let fp = fixed_point(&state.position, &state.velocity, &epoch, 0.0, &WGS72)
+                .expect("loop runs");
+            assert!(fp.mismatch < 1.0, "O{}: q = {}", case + 1, fp.mismatch);
+            assert_eq!(mode_flags(&fp.sgp4), mode_flags(&tle));
+
+            let gp = element_set(&fp.elements, fp.retrograde_factor, 0.0, &epoch);
+            let pairs = [
+                (gp.mean_motion, tle.gp.mean_motion),
+                (gp.eccentricity, tle.gp.eccentricity),
+                (gp.inclination, tle.gp.inclination),
+                (
+                    gp.right_ascension_of_ascending_node,
+                    tle.gp.right_ascension_of_ascending_node,
+                ),
+                (gp.argument_of_perigee, tle.gp.argument_of_perigee),
+                (gp.mean_anomaly, tle.gp.mean_anomaly),
+            ];
+            for (k, (got, want)) in pairs.iter().enumerate() {
+                let rel = abs(got - want) / abs(*want);
+                assert!(
+                    rel < *tol,
+                    "O{} element {k}: relative error {rel}",
+                    case + 1
+                );
+            }
+        }
+
+        // O5 (i = 0.0042 degrees), Orekit's hard case: the lunisolar
+        // periodics move the node vector by more than its own length, and the
+        // identity step alone stalls about 13 m short; Broyden converges
+        let (line1, line2) = OREKIT_TLES[4];
+        let tle = crate::gp::from_tle_lines(line1, line2, None).unwrap();
+        let state = sgp4_prop_delta(&tle, 0.0).unwrap();
+        let fp = fixed_point(
+            &state.position,
+            &state.velocity,
+            &tle.gp.epoch_datetime,
+            0.0,
+            &WGS72,
+        )
+        .expect("loop runs");
+        assert!(fp.mismatch < 1.0, "O5: q = {}", fp.mismatch);
+        assert_eq!(mode_flags(&fp.sgp4), mode_flags(&tle));
+
+        // Same root as the TLE, compared in equinoctial elements because the
+        // node of a 0.0042-degree orbit is poorly defined
+        let ce = classical(
+            tle.gp.mean_motion,
+            tle.gp.eccentricity,
+            tle.gp.inclination,
+            tle.gp.right_ascension_of_ascending_node,
+            tle.gp.argument_of_perigee,
+            tle.gp.mean_anomaly,
+        );
+        let (want, f_r) = classical_to_equinoctial(&ce);
+        assert_eq!(fp.retrograde_factor, f_r);
+        let got = element_vector(&fp.elements);
+        let want_v = element_vector(&want);
+        assert!(abs(got[0] / want_v[0] - 1.0) < 1e-10, "O5 n");
+        for k in 1..5 {
+            assert!(
+                abs(got[k] - want_v[k]) < 1e-10,
+                "O5 element {k}: {} against {}",
+                got[k],
+                want_v[k]
+            );
+        }
+        assert!(abs(wrap_pi(got[5] - want_v[5])) < 1e-9, "O5 lambda");
+    }
+
+    /// A target that isn't an ellipse gives no fixed point
+    ///
+    /// # Panics
+    /// * If a hyperbolic state yields a result
+    #[test]
+    fn test_fixed_point_rejects_hyperbolic() {
+        let epoch = day(TRUTH_DAY);
+        let r = [7000.0, 0.0, 0.0];
+        assert!(fixed_point(&r, &[0.0, 12.0, 0.0], &epoch, 0.0, &WGS72).is_none());
+    }
+
+    /// The two-loop path reproduces the propagated source state
+    ///
+    /// The guess matches SGP4's source state propagated to the epoch for a
+    /// 0.43 ms offset, several hours, an epoch outside the observation span,
+    /// and deep-space orbits, and the mode flags are recorded at the epoch.
+    ///
+    /// # Panics
+    /// * If a guess misses its target or records the wrong flags
+    #[test]
+    fn test_two_loop_paths() {
+        // 0.43 ms offset: the default epoch rounds 12:00:00.000431 down to
+        // 12:00:00, and the guess matches the single loop at the epoch
+        let iss = truth(2);
+        let mut source = day(TRUTH_DAY);
+        source.second = 0.000431;
+        let state = sgp4_prop_datetime(&iss, &source).unwrap();
+        let obs = new_fit_observation(
+            source,
+            FitMeasurement::State {
+                frame: CoordinateFrame::TEME,
+                position: state.position,
+                velocity: state.velocity,
+                noise: None,
+            },
+        );
+        let g = guess(&[obs], &FitOptions::default()).expect("guess");
+        let epoch = day(TRUTH_DAY);
+        let at_epoch = sgp4_prop_datetime(&iss, &epoch).unwrap();
+        let single = fixed_point(&at_epoch.position, &at_epoch.velocity, &epoch, 0.0, &WGS72)
+            .expect("loop runs");
+        for minutes in [0.0, -60.0] {
+            let d = distance(
+                &g.sgp4,
+                &single.sgp4,
+                &day(TRUTH_DAY + minutes / MINUTES_PER_DAY),
+            );
+            assert!(d < 1e-6, "0.43 ms offset: {d} km at {minutes} min");
+        }
+
+        // Several hours, epochs outside the span, and deep space: the guess
+        // reproduces the first loop's state propagated to the epoch
+        // The GEO truth (i = 0.057 degrees) is near-equatorial, as O5 is
+        let cases = [
+            (truth(2), TRUTH_DAY - 0.25, TRUTH_DAY, 1e-7),
+            (truth(2), TRUTH_DAY, TRUTH_DAY + 3.0, 1e-7),
+            (truth(2), TRUTH_DAY, TRUTH_DAY - 3.0, 1e-7),
+            (truth(1), TRUTH_DAY - 0.5, TRUTH_DAY, 1e-7),
+            (molniya(), TRUTH_DAY - 0.5, TRUTH_DAY, 1e-7),
+        ];
+        for (truth, source_day, epoch_day, tol) in cases {
+            let obs = observe(&truth, source_day, true);
+            let g = guess(&[obs], &epoch_opts(epoch_day)).expect("guess");
+            let FitMeasurement::State {
+                position, velocity, ..
+            } = obs.measurement
+            else {
+                unreachable!()
+            };
+            let first = fixed_point(&position, &velocity, &obs.datetime, 0.0, &WGS72).unwrap();
+            let epoch = day(epoch_day);
+            let target = sgp4_prop_datetime(&first.sgp4, &epoch).unwrap();
+            let got = sgp4_prop_delta(&g.sgp4, 0.0).unwrap();
+            let dr = norm(&core::array::from_fn(|k| {
+                got.position[k] - target.position[k]
+            }));
+            assert!(dr < tol, "source {source_day}, epoch {epoch_day}: {dr} km");
+            assert_eq!(g.mode, mode_flags(&truth));
+            assert_eq!(g.retrograde_factor, 1.0);
+            assert_eq!(g.source, Some(0));
+            assert_eq!(g.bstar, 0.0);
+
+            // B*0 = 0 against the truth's B*: visible, but small
+            let d = distance(&g.sgp4, &truth, &epoch);
+            assert!(
+                d < 20.0,
+                "source {source_day}, epoch {epoch_day}: {d} km from truth"
+            );
+        }
+        assert!(molniya().half_day_resonance && truth(1).whole_day_resonance);
+    }
+
+    /// An initial GP set is the only candidate
+    ///
+    /// Its state at the epoch starts the fit, and SGP4 errors on it are
+    /// reported.
+    ///
+    /// # Panics
+    /// * If the guess doesn't come from the initial GP set or an error is wrong
+    #[test]
+    fn test_initial_guess_start() {
+        let iss = truth(2);
+        let observations = observe_every(&iss, TRUTH_DAY + 0.1, 10.0, 5, false);
+        let mut opts = FitOptions {
+            initial_guess: Some(iss.gp.clone()),
+            ..FitOptions::default()
+        };
+        let g = guess(&observations, &opts).expect("guess");
+        let epoch = day(TRUTH_DAY + 0.1 + 40.0 / MINUTES_PER_DAY);
+        assert!(distance(&g.sgp4, &iss, &epoch) < 1e-7);
+        assert_eq!(g.source, None);
+        assert_eq!(g.scores, None);
+        assert_eq!(g.n0, g.elements.n);
+        assert_eq!(g.bstar, iss.gp.bstar);
+
+        let mut bad = iss.gp.clone();
+        bad.mean_motion = 0.0;
+        opts.initial_guess = Some(bad);
+        assert!(matches!(
+            guess(&observations, &opts),
+            Err(FitError::Sgp4(Sgp4Error::InvalidMeanMotion))
+        ));
+    }
+
+    /// B*0 is the prior center if set, else the initial GP set's B*, else 0
+    ///
+    /// # Panics
+    /// * If the precedence is wrong
+    #[test]
+    fn test_prior_center() {
+        let mut opts = FitOptions::default();
+        assert_eq!(prior_center(&opts), 0.0);
+        let gp = truth(2).gp;
+        let bstar = gp.bstar;
+        opts.initial_guess = Some(gp);
+        assert_eq!(prior_center(&opts), bstar);
+        opts.bstar_prior_center = Some(-3e-4);
+        assert_eq!(prior_center(&opts), -3e-4);
+    }
+
+    /// Full states become candidates in order
+    ///
+    /// Least stated noise first, then nearest the epoch, one per distinct
+    /// time.
+    ///
+    /// # Panics
+    /// * If the candidate order or the distinct-time rule is wrong
+    #[test]
+    fn test_state_candidates() {
+        // The three states nearest the epoch carry 1 km of stated noise, so
+        // the accurate ones further out are the candidates
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 10.0, 6, true);
+        for obs in &mut observations[3..] {
+            if let FitMeasurement::State { noise, .. } = &mut obs.measurement {
+                *noise = Some(FitStateNoise::Sigmas {
+                    position: 1.0,
+                    velocity: 1e-3,
+                });
+            }
+        }
+        let (checked, _, epoch_jd) = prepare(&observations, &FitOptions::default());
+        assert_eq!(state_order(&checked, epoch_jd), [2, 1, 0, 5, 4, 3]);
+        let sources: Vec<usize> = candidates(&observations, &FitOptions::default())
+            .iter()
+            .map(|c| c.source)
+            .collect();
+        assert_eq!(sources, [2, 1, 0]);
+
+        // Two states at the same time give one candidate
+        let observations = [
+            observe(&iss, TRUTH_DAY, true),
+            observe(&iss, TRUTH_DAY, true),
+            observe(&iss, TRUTH_DAY - 0.01, true),
+        ];
+        let sources: Vec<usize> = candidates(&observations, &FitOptions::default())
+            .iter()
+            .map(|c| c.source)
+            .collect();
+        assert_eq!(sources, [0, 2]);
+    }
+
+    /// A glitch on the nearest state, or on the two nearest, loses the scoring
+    ///
+    /// # Panics
+    /// * If a glitched candidate wins
+    #[test]
+    fn test_glitched_states_lose() {
+        let iss = truth(2);
+        let clean = observe_every(&iss, TRUTH_DAY, 10.0, 36, true);
+        let last = clean.len() - 1;
+
+        // Clean data: the three nearest states score almost alike
+        let g = guess(&clean, &FitOptions::default()).expect("guess");
+        assert!(g.source >= Some(last - 2));
+
+        let mut observations = clean.clone();
+        glitch_position(&mut observations[last], [100.0, 0.0, 0.0]);
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        assert!(g.source == Some(last - 1) || g.source == Some(last - 2));
+        let scores = g.scores.expect("scored");
+        assert!(scores[last] > 10.0 && median(&scores) < 0.1);
+
+        glitch_position(&mut observations[last - 1], [0.0, -50.0, 20.0]);
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        assert_eq!(g.source, Some(last - 2));
+    }
+
+    /// The velocity term uses n0, the median candidate mean motion
+    ///
+    /// The velocity sigma is n0*sigma_model in LEO and at GEO, and a velocity
+    /// glitch on one of the 3 nearest states keeps n0 within the other two.
+    ///
+    /// # Panics
+    /// * If n0 or a velocity sigma is off
+    #[test]
+    fn test_n0_velocity_term() {
+        for case in [2, 1] {
+            let truth = truth(case);
+            let observations = observe_every(&truth, TRUTH_DAY, 30.0, 4, true);
+            let opts = FitOptions::default();
+            let g = guess(&observations, &opts).expect("guess");
+            let motions: Vec<f64> = candidates(&observations, &opts)
+                .iter()
+                .map(|c| c.guess.elements.n)
+                .collect();
+            assert_eq!(motions.len(), 3);
+            assert_eq!(g.n0, median(&motions));
+            let kozai = rad_per_min(truth.gp.mean_motion);
+            assert!(
+                abs(g.n0 / kozai - 1.0) < 1e-6,
+                "n0 {} against {kozai}",
+                g.n0
+            );
+            for l in &g.noise {
+                let NoiseFactor::State(l) = l else {
+                    panic!("expected a state")
+                };
+                assert!(abs(l[3][3] / (g.n0 / 60.0 * MODEL_ERROR_SIGMA) - 1.0) < 1e-12);
+            }
+        }
+
+        // A 3% (about 230 m/s) along-track velocity glitch on the
+        // second-nearest state, which raises its apogee
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 30.0, 3, true);
+        if let FitMeasurement::State { velocity, .. } = &mut observations[1].measurement {
+            for v in velocity.iter_mut() {
+                *v *= 1.03;
+            }
+        }
+        let opts = FitOptions::default();
+        let motions: Vec<f64> = candidates(&observations, &opts)
+            .iter()
+            .map(|c| c.guess.elements.n)
+            .collect();
+        assert_eq!(motions.len(), 3);
+        let g = guess(&observations, &opts).expect("guess");
+        let (lo, hi) = (motions[0].min(motions[2]), motions[0].max(motions[2]));
+        assert!(abs(motions[1] - motions[0]) > 100.0 * (hi - lo));
+        assert!(g.n0 >= lo && g.n0 <= hi);
+    }
+
+    /// The median and the winner rule, including exact ties
+    ///
+    /// # Panics
+    /// * If a median or a winner is wrong
+    #[test]
+    fn test_median_and_best_candidate() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
+        assert_eq!(median(&[f64::INFINITY, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&[]), f64::INFINITY);
+
+        // Lowest median, then source nearer the epoch, then the earlier candidate
+        assert_eq!(
+            best_candidate(&[(2.0, 0.0), (1.0, 5.0), (1.0, 2.0)]),
+            Some(2)
+        );
+        assert_eq!(best_candidate(&[(1.0, 2.0), (1.0, 2.0)]), Some(0));
+        assert_eq!(best_candidate(&[(f64::INFINITY, 0.0), (3.0, 9.0)]), Some(1));
+        assert_eq!(best_candidate(&[(f64::INFINITY, 0.0)]), None);
+        assert_eq!(best_candidate(&[]), None);
+    }
+
+    /// Gibbs and Herrick-Gibbs velocities
+    ///
+    /// Gibbs is exact on two-body positions, and Herrick-Gibbs accurate on
+    /// close ones.
+    ///
+    /// # Panics
+    /// * If a velocity is off
+    #[test]
+    fn test_gibbs_and_herrick_gibbs() {
+        let mu = WGS72.mu;
+        // Herrick-Gibbs on 0.5 degrees of mean anomaly, about 4 degrees of
+        // true anomaly near the HEO perigee
+        for (case, spacing) in [(CASES[0], 20.0), (CASES[3], 10.0), (CASES[6], 30.0)] {
+            let at = |dm: f64| {
+                let ce = classical(case.0, case.1, case.2, case.3, case.4, case.5 + dm);
+                two_body_state(&ce, mu)
+            };
+            let seconds = |dm: f64| dm / 360.0 * 86400.0 / case.0;
+            let (r1, _) = at(-spacing);
+            let (r2, v2) = at(0.0);
+            let (r3, _) = at(spacing);
+            let v = gibbs(&r1, &r2, &r3, mu).expect("not degenerate");
+            let err = norm(&core::array::from_fn(|k| v[k] - v2[k]));
+            assert!(err < 1e-10, "Gibbs: {err} km/s");
+
+            let (r1, _) = at(-0.5);
+            let (r3, _) = at(0.5);
+            let v = herrick_gibbs(&r1, &r2, &r3, seconds(0.5), seconds(0.5), mu);
+            let err = norm(&core::array::from_fn(|k| v[k] - v2[k])) / norm(&v2);
+            assert!(err < 1e-5, "Herrick-Gibbs: relative error {err}");
+        }
+        assert!(
+            gibbs(
+                &[7000.0, 0.0, 0.0],
+                &[7000.0, 0.0, 0.0],
+                &[7000.0, 0.0, 0.0],
+                mu
+            )
+            .is_none()
+        );
+    }
+
+    /// The triple checks and the method switch
+    ///
+    /// Direction, coplanarity, span cap, timing and the switch between Gibbs
+    /// and Herrick-Gibbs, and the timing check on an e = 0.74 orbit near
+    /// perigee and near apogee.
+    ///
+    /// # Panics
+    /// * If a check accepts a bad triple or rejects a good one
+    #[test]
+    fn test_triple_checks() {
+        let mu = WGS72.mu;
+        let leo = CASES[0];
+        let at = |ce: (f64, f64, f64, f64, f64, f64), dm: f64| {
+            two_body_state(&classical(ce.0, ce.1, ce.2, ce.3, ce.4, ce.5 + dm), mu).0
+        };
+        let seconds = |n: f64, dm: f64| dm / 360.0 * 86400.0 / n;
+        let dt = seconds(leo.0, 20.0);
+        let (r1, r2, r3) = (at(leo, -20.0), at(leo, 0.0), at(leo, 20.0));
+        assert!(triple_velocity(&r1, &r2, &r3, dt, dt, mu).is_some());
+
+        // Direction: r3 between r1 and r2
+        let r_back = at(leo, -10.0);
+        assert!(triple_velocity(&r1, &r2, &r_back, dt, dt, mu).is_none());
+
+        // Coplanarity: r2 tilted 2 degrees out of the plane fails, 0.5 passes
+        let normal = cross(&r1, &r3);
+        let tilt = |degrees: f64| -> [f64; 3] {
+            let a = degrees * PI / 180.0;
+            let (rn, nn) = (norm(&r2), norm(&normal));
+            core::array::from_fn(|k| cos(a) * r2[k] + sin(a) * rn * normal[k] / nn)
+        };
+        assert!(triple_velocity(&r1, &tilt(2.0), &r3, dt, dt, mu).is_none());
+        assert!(triple_velocity(&r1, &tilt(0.5), &r3, dt, dt, mu).is_some());
+
+        // Span cap: legs of 50 degrees
+        let dt50 = seconds(leo.0, 50.0);
+        assert!(triple_velocity(&at(leo, -50.0), &r2, &at(leo, 50.0), dt50, dt50, mu).is_none());
+
+        // Timing: the same geometry one orbit later
+        let orbit = 86400.0 / leo.0;
+        assert!(triple_velocity(&r1, &r2, &r3, dt + orbit, dt, mu).is_none());
+
+        // Method switch: one leg each side of 3 degrees
+        let (r_a, r_b) = (at(leo, -2.0), at(leo, 5.0));
+        let (dt_a, dt_b) = (seconds(leo.0, 2.0), seconds(leo.0, 5.0));
+        assert!(triple_velocity(&r_a, &r2, &r_b, dt_a, dt_b, mu).is_none());
+        let r_c = at(leo, 2.0);
+        assert!(triple_velocity(&r_a, &r2, &r_c, dt_a, dt_a, mu).is_some());
+
+        // HEO, e = 0.74: near perigee and near apogee the timing check passes
+        // with margin
+        let heo = CASES[3];
+        for (center, dm) in [(-5.0, 1.0), (175.0, 12.0)] {
+            let ra = at(heo, center - dm);
+            let rb = at(heo, center);
+            let rc = at(heo, center + dm);
+            let dt = seconds(heo.0, dm);
+            for (p, q) in [(&ra, &rb), (&rb, &rc)] {
+                let theta = separation(p, q);
+                let r_mean = 0.5 * (norm(p) + norm(q));
+                let ratio = dt / (theta / sqrt(mu / (r_mean * r_mean * r_mean)));
+                assert!(
+                    ratio > 1.0 / 2.5 && ratio < 2.5,
+                    "M = {center}: timing ratio {ratio}, leg {} degrees",
+                    theta * 180.0 / PI
+                );
+            }
+            assert!(
+                triple_velocity(&ra, &rb, &rc, dt, dt, mu).is_some(),
+                "M = {center}"
+            );
+        }
+    }
+
+    /// Triples from positions only
+    ///
+    /// Three independent triples with balanced legs, the second-to-last
+    /// position skipped as a middle point at the default epoch, and a start
+    /// near the truth.
+    ///
+    /// # Panics
+    /// * If the triples overlap, are unbalanced, or start far from the truth
+    #[test]
+    fn test_triples_from_positions() {
+        let iss = truth(2);
+        let observations = observe_every(&iss, TRUTH_DAY, 1.0, 100, false);
+        let (checked, _, _) = prepare(&observations, &FitOptions::default());
+        let found = candidates(&observations, &FitOptions::default());
+        assert_eq!(found.len(), 3);
+        let mut seen = alloc::vec![false; observations.len()];
+        for c in &found {
+            assert_eq!(c.used.len(), 3);
+            assert_eq!(c.used[1], c.source);
+            assert!(c.source < observations.len() - 2);
+            for &j in &c.used {
+                assert!(!seen[j], "observation {j} used twice");
+                seen[j] = true;
+            }
+            let [r1, r2, r3] =
+                [0, 1, 2].map(|k| observed_position(&checked[c.used[k]].measurement));
+            let (t12, t23) = (separation(&r1, &r2), separation(&r2, &r3));
+            assert!(t12.max(t23) <= TRIPLE_LEG_BALANCE * t12.min(t23));
+            assert!(t12 + t23 < TRIPLE_SPAN_CAP);
+        }
+
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        let epoch = observations[99].datetime;
+        let d = distance(&g.sgp4, &iss, &epoch);
+        assert!(d < 50.0, "triple start {d} km from truth");
+        assert!(median(&g.scores.unwrap()) < 50.0);
+    }
+
+    /// States far from the epoch come first, and triples near it top them up
+    ///
+    /// # Panics
+    /// * If the candidate sources are wrong
+    #[test]
+    fn test_states_then_triples() {
+        let iss = truth(2);
+        let mut observations = alloc::vec![
+            observe(&iss, TRUTH_DAY - 2.0, true),
+            observe(&iss, TRUTH_DAY - 1.9, true),
+        ];
+        observations.extend(observe_every(&iss, TRUTH_DAY, 1.0, 60, false));
+        let found = candidates(&observations, &FitOptions::default());
+        let sources: Vec<usize> = found.iter().map(|c| c.source).collect();
+        assert_eq!(sources[..2], [1, 0]);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[2].used.len(), 3);
+        assert!(guess(&observations, &FitOptions::default()).is_ok());
+    }
+
+    /// The nearest middle point failing coplanarity is skipped for the next
+    ///
+    /// # Panics
+    /// * If the glitched middle point is used as a source
+    #[test]
+    fn test_triple_coplanarity_skip() {
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 1.0, 100, false);
+
+        // 500 km along the orbit normal, about 4 degrees out of the plane
+        let state = sgp4_prop_datetime(&iss, &observations[50].datetime).unwrap();
+        let h = cross(&state.position, &state.velocity);
+        let hn = norm(&h);
+        glitch_position(
+            &mut observations[50],
+            core::array::from_fn(|k| 500.0 * h[k] / hn),
+        );
+        let opts = epoch_opts(TRUTH_DAY + 50.0 / MINUTES_PER_DAY);
+        let found = candidates(&observations, &opts);
+        assert_eq!(found[0].source, 49);
+        assert!(found.iter().all(|c| !c.used.contains(&50)));
+    }
+
+    /// Positions from several passes: every triple comes from one pass
+    ///
+    /// # Panics
+    /// * If a triple straddles two passes
+    #[test]
+    fn test_triples_from_passes() {
+        let iss = truth(2);
+        let mut observations = Vec::new();
+        for start in [0.0, 100.0, 200.0] {
+            observations.extend(observe_every(
+                &iss,
+                TRUTH_DAY + start / MINUTES_PER_DAY,
+                1.0,
+                11,
+                false,
+            ));
+        }
+        let found = candidates(&observations, &FitOptions::default());
+        assert!(!found.is_empty());
+        for c in &found {
+            let pass = |j: usize| j / 11;
+            assert!(
+                c.used.iter().all(|&j| pass(j) == pass(c.source)),
+                "{:?}",
+                c.used
+            );
+        }
+        assert!(guess(&observations, &FitOptions::default()).is_ok());
+    }
+
+    /// Glitched triples lose the scoring
+    ///
+    /// A glitched position spoils at most one triple, and a glitched single
+    /// state among many positions loses to a triple.
+    ///
+    /// # Panics
+    /// * If a glitched candidate wins
+    #[test]
+    fn test_glitched_triples_lose() {
+        let iss = truth(2);
+        let clean = observe_every(&iss, TRUTH_DAY, 1.0, 100, false);
+
+        // The glitch lands in the first triple, whose start then scores worst
+        let first = candidates(&clean, &FitOptions::default())[0].used.clone();
+        let mut observations = clean.clone();
+        glitch_position(&mut observations[first[1]], [0.0, 0.0, 30.0]);
+        let found = candidates(&observations, &FitOptions::default());
+        let spoiled = found.iter().filter(|c| c.used.contains(&first[1])).count();
+        assert!(spoiled <= 1);
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        let winner = found.iter().find(|c| Some(c.source) == g.source).unwrap();
+        assert!(!winner.used.contains(&first[1]));
+
+        // A single state with a 100 km glitch
+        let mut observations = clean;
+        let mut state = observe(&iss, TRUTH_DAY + 99.5 / MINUTES_PER_DAY, true);
+        glitch_position(&mut state, [100.0, 0.0, 0.0]);
+        observations.push(state);
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        assert_eq!(
+            candidates(&observations, &FitOptions::default())[0].source,
+            100
+        );
+        assert_ne!(g.source, Some(100));
+    }
+
+    /// Fewer triples, or none
+    ///
+    /// Too few positions for 3 triples give fewer candidates, and positions
+    /// with no passing triple and no state give StartingGuessFailed.
+    ///
+    /// # Panics
+    /// * If the candidate count or the error is wrong
+    #[test]
+    fn test_few_triples() {
+        let iss = truth(2);
+        let observations = observe_every(&iss, TRUTH_DAY, 5.0, 5, false);
+        assert_eq!(candidates(&observations, &FitOptions::default()).len(), 1);
+        assert!(guess(&observations, &FitOptions::default()).is_ok());
+
+        // One position per orbit: every leg fails the timing check
+        let observations = observe_every(&iss, TRUTH_DAY, 100.0, 4, false);
+        assert!(candidates(&observations, &FitOptions::default()).is_empty());
+        assert!(matches!(
+            guess(&observations, &FitOptions::default()),
+            Err(FitError::StartingGuessFailed)
+        ));
+
+        // A hyperbolic state and no positions
+        let obs = new_fit_observation(
+            day(TRUTH_DAY),
+            FitMeasurement::State {
+                frame: CoordinateFrame::TEME,
+                position: [7000.0, 0.0, 0.0],
+                velocity: [0.0, 12.0, 0.0],
+                noise: None,
+            },
+        );
+        assert!(matches!(
+            guess(&[obs], &FitOptions::default()),
+            Err(FitError::StartingGuessFailed)
+        ));
+    }
+
+    /// Sun-synchronous truth at [`TRUTH_DAY`]: retrograde, i = 98.7 degrees
+    ///
+    /// # Returns
+    /// * `truth` - The propagator
+    ///
+    /// # Panics
+    /// * If the elements don't initialize
+    fn sun_synchronous() -> Sgp4 {
+        let gp = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 14.6,
+            eccentricity: 0.002,
+            inclination: 98.7,
+            right_ascension_of_ascending_node: 30.0,
+            argument_of_perigee: 80.0,
+            mean_anomaly: 200.0,
+            bstar: 5e-5,
+            classification: 'U',
+            ..Default::default()
+        };
+        init_sgp4(&gp, None).expect("valid elements")
+    }
+
+    /// Minimal sets of positions give a start
+    ///
+    /// Three or four positions in one pass, evenly or unevenly spaced, because
+    /// a triple needs legs in the same method's range, not balanced ones.
+    ///
+    /// # Panics
+    /// * If a set gives no start or a start far from the truth
+    #[test]
+    fn test_minimal_position_sets() {
+        let iss = truth(2);
+        for minutes in [
+            alloc::vec![0.0, 5.0, 10.0],
+            alloc::vec![0.0, 3.0, 10.0],
+            alloc::vec![0.0, 8.5, 10.5, 12.5],
+        ] {
+            let observations: Vec<FitObservation> = minutes
+                .iter()
+                .map(|m| observe(&iss, TRUTH_DAY + m / MINUTES_PER_DAY, false))
+                .collect();
+            let g = guess(&observations, &FitOptions::default())
+                .unwrap_or_else(|e| panic!("{minutes:?}: {e:?}"));
+            let last = observations.last().unwrap().datetime;
+            let d = distance(&g.sgp4, &iss, &last);
+            assert!(d < 50.0, "{minutes:?}: start {d} km from truth");
+        }
+    }
+
+    /// Pairing of a triple's legs
+    ///
+    /// Widest shorter leg, matched by ratio, in one method's range, balanced
+    /// in the strict pass, with distinct outer points.
+    ///
+    /// # Panics
+    /// * If a pair is wrong
+    #[test]
+    fn test_leg_pairs() {
+        let deg = PI / 180.0;
+        let legs = |list: &[(usize, f64)]| -> Vec<(usize, f64)> {
+            list.iter().map(|&(j, t)| (j, t * deg)).collect()
+        };
+
+        // 1 degree is nearer 20 by difference, but in the other method's range
+        let pairs = leg_pairs(&legs(&[(0, 20.0)]), &legs(&[(1, 1.0), (2, 40.0)]), true);
+        assert_eq!(pairs, [(0, 2)]);
+
+        // 37 degrees (ratio 1.85) beats 4 (ratio 5)
+        let pairs = leg_pairs(&legs(&[(0, 20.0)]), &legs(&[(1, 4.0), (2, 37.0)]), true);
+        assert_eq!(pairs, [(0, 2)]);
+
+        // A ratio of 3 passes only in the relaxed pass
+        let (left, right) = (legs(&[(0, 10.0)]), legs(&[(1, 30.0)]));
+        assert!(leg_pairs(&left, &right, true).is_empty());
+        assert_eq!(leg_pairs(&left, &right, false), [(0, 1)]);
+
+        // Legs on either side of the switch angle never pair
+        assert!(leg_pairs(&legs(&[(0, 2.0)]), &legs(&[(1, 10.0)]), false).is_empty());
+
+        // Ranked by the shorter leg, with distinct outer points
+        let left = legs(&[(0, 20.0), (3, 19.0), (4, 10.0)]);
+        let right = legs(&[(1, 20.0), (2, 12.0)]);
+        assert_eq!(leg_pairs(&left, &right, true), [(0, 1), (4, 2)]);
+    }
+
+    /// A glitched last position doesn't spoil the middle points near it
+    ///
+    /// # Panics
+    /// * If no triple is found or the glitched point is used
+    #[test]
+    fn test_glitched_endpoint() {
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 1.0, 21, false);
+        let last = observations.len() - 1;
+        let state = sgp4_prop_datetime(&iss, &observations[last].datetime).unwrap();
+        let h = cross(&state.position, &state.velocity);
+        let hn = norm(&h);
+        glitch_position(
+            &mut observations[last],
+            core::array::from_fn(|k| 500.0 * h[k] / hn),
+        );
+        let found = candidates(&observations, &FitOptions::default());
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|c| !c.used.contains(&last)));
+    }
+
+    /// Middle points with the least stated position noise come first
+    ///
+    /// # Panics
+    /// * If a noisy point is used as a middle point while accurate ones remain
+    #[test]
+    fn test_triple_noise_order() {
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 1.0, 100, false);
+        for obs in &mut observations[70..] {
+            if let FitMeasurement::Position { noise, .. } = &mut obs.measurement {
+                *noise = Some(FitPositionNoise::Sigma(50.0));
+            }
+        }
+        let found = candidates(&observations, &FitOptions::default());
+        assert_eq!(found.len(), 3);
+        assert!(
+            found.iter().all(|c| c.source < 70),
+            "{:?}",
+            found.iter().map(|c| c.source).collect::<Vec<_>>()
+        );
+    }
+
+    /// Gibbs returns nothing for points on no conic about the origin
+    ///
+    /// # Panics
+    /// * If an inward glitch on the middle point gives a velocity
+    #[test]
+    fn test_gibbs_sign_checks() {
+        let deg = PI / 180.0;
+        let at = |r: f64, angle: f64| [r * cos(angle * deg), r * sin(angle * deg), 0.0];
+        let (r1, r3) = (at(7000.0, 0.0), at(7000.0, 10.0));
+        assert!(gibbs(&r1, &at(7000.0, 5.0), &r3, WGS72.mu).is_some());
+        assert!(gibbs(&r1, &at(6950.0, 5.0), &r3, WGS72.mu).is_none());
+    }
+
+    /// The Kepler time-of-flight check
+    ///
+    /// Accepts a real triple and rejects one whose leg wraps an orbit,
+    /// including a wrap near an e = 0.74 apogee that passes the
+    /// circular-orbit timing screen.
+    ///
+    /// # Panics
+    /// * If the check is wrong
+    #[test]
+    fn test_kepler_times() {
+        let mu = WGS72.mu;
+        let deg = PI / 180.0;
+        let (n, e) = (2.006, 0.74);
+        let period = 86400.0 / n;
+        let mean_anomaly = |nu_deg: f64| {
+            let nu = nu_deg * deg;
+            let ea = 2.0 * atan2(sqrt(1.0 - e) * sin(nu / 2.0), sqrt(1.0 + e) * cos(nu / 2.0));
+            rem_euclid(ea - e * sin(ea), 2.0 * PI) / deg
+        };
+        let at =
+            |nu: f64| two_body_state(&classical(n, e, 63.4, 10.0, 270.0, mean_anomaly(nu)), mu).0;
+        let time = |nu: f64| mean_anomaly(nu) / 360.0 * period;
+
+        // A real triple across apogee
+        let (r1, r2, r3) = (at(160.0), at(180.0), at(200.0));
+        let (dt21, dt32) = (time(180.0) - time(160.0), time(200.0) - time(180.0));
+        let v2 = gibbs(&r1, &r2, &r3, mu).unwrap();
+        assert!(kepler_times_ok(&r1, &r2, &r3, &v2, dt21, dt32, mu));
+        assert!(!kepler_times_ok(
+            &r1,
+            &r2,
+            &r3,
+            &v2,
+            dt21 + period,
+            dt32,
+            mu
+        ));
+
+        // The review's wrap: 200 degrees, then 160 degrees one orbit later,
+        // passes the timing screen but not the time of flight
+        let (ra, rb) = (at(200.0), at(160.0));
+        let dt = period - (time(200.0) - time(160.0));
+        assert!(leg_timing_ok(&ra, &rb, separation(&ra, &rb), dt, mu));
+        let rc = at(120.0);
+        let dt_c = period - (time(160.0) - time(120.0));
+        let v = gibbs(&ra, &rb, &rc, mu).unwrap();
+        assert!(!kepler_times_ok(&ra, &rb, &rc, &v, dt, dt_c, mu));
+    }
+
+    /// The Broyden helpers and `wrap_pi`
+    ///
+    /// The step solves J*d = g, and a singular or non-finite J gives none; the
+    /// update maps the step to the observed change and skips zero, tiny and
+    /// non-finite inputs; `wrap_pi` keeps small angles exact.
+    ///
+    /// # Panics
+    /// * If a helper is wrong
+    #[test]
+    fn test_broyden_helpers() {
+        let gap = [1.0, -2.0, 3.0, 0.5, -0.25, 1e-3];
+        let step = broyden_step(&diagonal([1.0; 6]), &gap).unwrap();
+        for k in 0..6 {
+            assert!(abs(step[k] - gap[k]) < 1e-15);
+        }
+        let mut singular = diagonal([1.0; 6]);
+        singular[5][5] = 0.0;
+        assert!(broyden_step(&singular, &gap).is_none());
+        singular[5][5] = f64::NAN;
+        assert!(broyden_step(&singular, &gap).is_none());
+
+        let mut j = diagonal([1.0; 6]);
+        let dx = [1e-3, 0.0, 2e-3, 0.0, 0.0, -1e-3];
+        let de = [3e-3, 1e-3, 0.0, 0.0, 5e-4, -1e-3];
+        assert!(broyden_update(&mut j, &dx, &de));
+        for (row, de_i) in j.iter().zip(&de) {
+            let mapped: f64 = row.iter().zip(&dx).map(|(a, b)| a * b).sum();
+            assert!(abs(mapped - de_i) < 1e-15);
+        }
+        let before = j;
+        assert!(!broyden_update(&mut j, &[0.0; 6], &de));
+        assert!(!broyden_update(&mut j, &[1e-200; 6], &de));
+        assert!(!broyden_update(&mut j, &dx, &[f64::INFINITY; 6]));
+        assert_eq!(j, before);
+
+        assert_eq!(wrap_pi(1e-15), 1e-15);
+        assert_eq!(wrap_pi(-2e-16), -2e-16);
+        assert_eq!(wrap_pi(-PI), PI);
+        assert!(abs(wrap_pi(1.5 * PI) + 0.5 * PI) < 1e-15);
+    }
+
+    /// A candidate is usable only if SGP4 succeeds at most observation times
+    ///
+    /// # Panics
+    /// * If the rule is wrong
+    #[test]
+    fn test_mostly_propagated() {
+        let ok = Some(StateVector::default());
+        assert!(mostly_propagated(&[ok, ok, None]));
+        assert!(!mostly_propagated(&[ok, None, None]));
+        assert!(!mostly_propagated(&[ok, None]));
+        assert!(!mostly_propagated(&[ok, ok, None, None]));
+        assert!(mostly_propagated(&[ok, ok, ok, None]));
+    }
+
+    /// A full state whose loop fails is replaced by the next one
+    ///
+    /// # Panics
+    /// * If the candidate count or sources are wrong
+    #[test]
+    fn test_failed_state_replaced() {
+        let iss = truth(2);
+        let mut observations = observe_every(&iss, TRUTH_DAY, 10.0, 4, true);
+        if let FitMeasurement::State { velocity, .. } = &mut observations[3].measurement {
+            for v in velocity.iter_mut() {
+                *v *= 2.0;
+            }
+        }
+        let sources: Vec<usize> = candidates(&observations, &FitOptions::default())
+            .iter()
+            .map(|c| c.source)
+            .collect();
+        assert_eq!(sources, [2, 1, 0]);
+    }
+
+    /// Starts on a retrograde orbit (f_r = -1)
+    ///
+    /// The two-loop path from a state, and a start from positions only.
+    ///
+    /// # Panics
+    /// * If a start is wrong
+    #[test]
+    fn test_retrograde_start() {
+        let sso = sun_synchronous();
+        let obs = observe(&sso, TRUTH_DAY - 0.25, true);
+        let g = guess(&[obs], &epoch_opts(TRUTH_DAY)).expect("guess");
+        assert_eq!(g.retrograde_factor, -1.0);
+        let FitMeasurement::State {
+            position, velocity, ..
+        } = obs.measurement
+        else {
+            unreachable!()
+        };
+        let first = fixed_point(&position, &velocity, &obs.datetime, 0.0, &WGS72).unwrap();
+        assert!(first.mismatch < 1.0);
+        let epoch = day(TRUTH_DAY);
+        assert!(distance(&g.sgp4, &first.sgp4, &epoch) < 1e-7);
+
+        let observations = observe_every(&sso, TRUTH_DAY, 1.0, 60, false);
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        assert_eq!(g.retrograde_factor, -1.0);
+        let d = distance(&g.sgp4, &sso, &observations[59].datetime);
+        assert!(d < 50.0, "start {d} km from truth");
+    }
+
+    /// Close positions use Herrick-Gibbs end to end
+    ///
+    /// # Panics
+    /// * If the triples don't use Herrick-Gibbs or the start is far off
+    #[test]
+    fn test_herrick_gibbs_start() {
+        let iss = truth(2);
+        let observations = observe_every(&iss, TRUTH_DAY, 5.0 / 60.0, 13, false);
+        let (checked, _, _) = prepare(&observations, &FitOptions::default());
+        let found = candidates(&observations, &FitOptions::default());
+        assert!(!found.is_empty());
+        for c in &found {
+            let [r1, r2, r3] =
+                [0, 1, 2].map(|k| observed_position(&checked[c.used[k]].measurement));
+            assert!(separation(&r1, &r2) < TRIPLE_SWITCH_ANGLE);
+            assert!(separation(&r2, &r3) < TRIPLE_SWITCH_ANGLE);
+        }
+        let g = guess(&observations, &FitOptions::default()).expect("guess");
+        assert!(distance(&g.sgp4, &iss, &observations[12].datetime) < 0.01);
+    }
+
+    /// Unsorted input gives the same start, with indices into the input
+    ///
+    /// # Panics
+    /// * If the start or the source index differs
+    #[test]
+    fn test_unsorted_input() {
+        let iss = truth(2);
+        let sorted = observe_every(&iss, TRUTH_DAY, 1.0, 100, false);
+        let order: Vec<usize> = (0..100).map(|k| (k * 37) % 100).collect();
+        let shuffled: Vec<FitObservation> = order.iter().map(|&k| sorted[k]).collect();
+        let a = guess(&sorted, &FitOptions::default()).expect("guess");
+        let b = guess(&shuffled, &FitOptions::default()).expect("guess");
+        assert_eq!(order[b.source.unwrap()], a.source.unwrap());
+        assert!(distance(&a.sgp4, &b.sgp4, &sorted[99].datetime) < 1e-9);
+        let (sa, sb) = (a.scores.unwrap(), b.scores.unwrap());
+        for (k, &j) in order.iter().enumerate() {
+            assert_eq!(sb[k], sa[j]);
+        }
+    }
+
+    /// WGS-84 is used throughout the loops when set
+    ///
+    /// # Panics
+    /// * If the guess doesn't reproduce the WGS-84 target
+    #[test]
+    fn test_wgs84_start() {
+        use crate::common::WGS84;
+        let iss = truth(2);
+        let obs = observe(&iss, TRUTH_DAY - 0.25, true);
+        let opts = FitOptions {
+            wgs: Some(WGS84),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let g = guess(&[obs], &opts).expect("guess");
+        let FitMeasurement::State {
+            position, velocity, ..
+        } = obs.measurement
+        else {
+            unreachable!()
+        };
+        let first = fixed_point(&position, &velocity, &obs.datetime, 0.0, &WGS84).unwrap();
+        let epoch = day(TRUTH_DAY);
+        let target = sgp4_prop_datetime(&first.sgp4, &epoch).unwrap();
+        let got = sgp4_prop_delta(&g.sgp4, 0.0).unwrap();
+        let dr = norm(&core::array::from_fn(|k| {
+            got.position[k] - target.position[k]
+        }));
+        assert!(dr < 1e-7, "{dr} km");
+        assert_eq!(g.sgp4.wgs.mu, WGS84.mu);
+    }
+
+    /// The mode flags are recorded at the fit epoch
+    ///
+    /// They come from the start at the fit epoch, not from the initial GP set
+    /// at its own epoch: drag carries a 225.1-minute orbit below the
+    /// deep-space boundary within 5 days.
+    ///
+    /// # Panics
+    /// * If the flags are taken from the initial GP set
+    #[test]
+    fn test_flags_at_fit_epoch() {
+        let gp = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 6.4005,
+            eccentricity: 0.45,
+            inclination: 30.0,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 90.0,
+            mean_anomaly: 0.0,
+            bstar: 0.01,
+            classification: 'U',
+            ..Default::default()
+        };
+        let initial = init_sgp4(&gp, None).unwrap();
+        assert!(initial.deep_space);
+        let obs = observe(&initial, TRUTH_DAY + 5.0, true);
+        let opts = FitOptions {
+            initial_guess: Some(gp),
+            ..FitOptions::default()
+        };
+        let g = guess(&[obs], &opts).expect("guess");
+        assert!(!g.mode.deep_space);
+        assert_eq!(g.mode, mode_flags(&g.sgp4));
     }
 }
