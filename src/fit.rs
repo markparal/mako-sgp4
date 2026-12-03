@@ -31,11 +31,15 @@ use core::fmt;
 // ------------------
 // Internal Libraries
 // ------------------
-use crate::common::{CoordinateFrame, StateVector, WGS72, Wgs};
+use crate::common::{CoordinateFrame, StateVector, WGS72, Wgs, deg2rad};
 use crate::gp::GenPerturbElementSet;
 use crate::linalg::{Svd, damped_step, householder_qr, jacobi_svd, solve_lower, svd_project};
 use crate::math::{abs, atan2, cos, rem_euclid, sin, sqrt};
-use crate::sgp4::{Sgp4, Sgp4Error, init_sgp4, sgp4_prop_datetime, sgp4_prop_delta};
+use crate::sgp4::{
+    Branches, C3_E, DEEP_SPACE_PERIOD, HALF_DAY_BAND_E, HALF_DAY_E, HALF_DAY_N, RAAN_RATE_I,
+    SIMPLIFIED_DRAG_HP, Sgp4, Sgp4Error, WHOLE_DAY_N, init_sgp4, init_sgp4_with_branches,
+    sgp4_prop_datetime, sgp4_prop_delta,
+};
 use crate::time::{DateTime, Timezone, round_to_tle_epoch, utc2jday};
 
 // -------
@@ -357,23 +361,6 @@ pub(crate) struct ClassicalElements {
     pub mean_anomaly: f64,
 }
 
-/// SGP4 mode flags held for the fit
-///
-/// The three flags an element set stores that switch SGP4 between branches.
-/// Algorithm step 3 of the fit plan records them from the starting guess at
-/// the fit epoch, and every iterate is held to them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ModeFlags {
-    /// Deep space (period of 225 minutes or more)
-    pub deep_space: bool,
-
-    /// Whole-day resonance
-    pub whole_day_resonance: bool,
-
-    /// Half-day resonance
-    pub half_day_resonance: bool,
-}
-
 /// Result of the fixed-point loop
 ///
 /// Mean elements whose SGP4 state at their epoch reproduces a target state,
@@ -415,7 +402,7 @@ pub(crate) struct Candidate {
 /// Starting point of the Levenberg-Marquardt fit
 ///
 /// The result of algorithm steps 2 and 3 of the fit plan, except the
-/// pre-screen of step 2.7: the starting elements, B*0, the held flags, and the
+/// pre-screen of step 2.7: the starting elements, B*0, the held branches, and the
 /// noise model fixed for the fit.
 #[derive(Clone)]
 pub(crate) struct StartingGuess {
@@ -428,8 +415,9 @@ pub(crate) struct StartingGuess {
     /// Retrograde factor, held for the fit
     pub retrograde_factor: f64,
 
-    /// Mode flags of the starting elements at the fit epoch, held for the fit
-    pub mode: ModeFlags,
+    /// Branch choices of the starting elements at the fit epoch, held by the
+    /// first Levenberg-Marquardt run
+    pub branches: Branches,
 
     /// Reference mean motion n0 of the noise model \[rad/min\]
     pub n0: f64,
@@ -454,8 +442,8 @@ pub(crate) struct StartingGuess {
 ///
 /// Everything the fit holds constant while the unknowns change: the
 /// observations and their noise factors, the time of each observation from
-/// the epoch, the retrograde factor and mode flags of the starting guess, and
-/// the B* prior. The unknowns are x = (n, a_f, a_g, chi, psi, lambda, B*),
+/// the epoch, the retrograde factor, the branch choices the run holds, and the
+/// B* prior. The unknowns are x = (n, a_f, a_g, chi, psi, lambda, B*),
 /// equation 1 of the fit plan, with n the Kozai mean motion in rad/min.
 pub(crate) struct LmProblem<'a> {
     /// The checked observations, in input order
@@ -473,8 +461,9 @@ pub(crate) struct LmProblem<'a> {
     /// Retrograde factor of the elements, held for the fit
     pub retrograde_factor: f64,
 
-    /// Mode flags every evaluated point must keep
-    pub mode: ModeFlags,
+    /// Branch choices the run holds: residuals are evaluated with them forced,
+    /// and an accepted point must choose the same live branches itself
+    pub branches: Branches,
 
     /// Center of the B* prior, B*0 \[1/ER\]
     pub bstar_center: f64,
@@ -509,9 +498,9 @@ pub(crate) struct Linearization {
 
 /// Outcome of a Levenberg-Marquardt run
 ///
-/// The last accepted iterate, which has the lowest cost of the run, and why
-/// the run stopped.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The last accepted iterate, which has the lowest cost of the run, the edges
+/// it is held against, and why the run stopped.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LmRun {
     /// Unknowns x = (n, a_f, a_g, chi, psi, lambda, B*) of the last accepted
     /// iterate, n in rad/min and B* in 1/ER
@@ -526,6 +515,66 @@ pub(crate) struct LmRun {
 
     /// Why the run stopped
     pub status: LmStatus,
+
+    /// Edges the last iterate is held against, at most [`MAX_ACTIVE_EDGES`]
+    pub active: Vec<ActiveEdge>,
+}
+
+/// An edge a Levenberg-Marquardt run is held against
+///
+/// The run slides along the edge, on its own side, until the Gauss-Newton
+/// step leaves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActiveEdge {
+    /// The edge
+    pub edge: Edge,
+
+    /// The run's side: the sign of the edge function, +1.0 or -1.0
+    pub side: f64,
+}
+
+/// An active edge linearized at one iterate
+///
+/// In the column-scaled unknowns y = D*x of the linearization.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EdgeRow {
+    /// Gradient of the edge function with respect to y
+    pub gradient: [f64; 7],
+
+    /// Edge function value at the iterate
+    pub value: f64,
+
+    /// Value the step holds the edge function at, a hair on the run's side
+    pub target: f64,
+}
+
+/// Edges near the result of a run, and the linearization data to cross them
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgeScan {
+    /// Live edges the run is held against or within [`EDGE_TRIGGER`] sigmas
+    /// of, nearest first
+    pub edges: Vec<Edge>,
+
+    /// Finite-difference steps at the result
+    pub steps: [f64; 7],
+
+    /// Column scales of the linearization at the result
+    pub scale: [f64; 7],
+
+    /// Rows of b, the prior row included
+    pub rows: usize,
+}
+
+/// Result of fitting both sides of the edges near a fit
+///
+/// The run with the lowest cost and the branch choices it held.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SideFit {
+    /// The chosen run
+    pub run: LmRun,
+
+    /// Branch choices the chosen run held
+    pub branches: Branches,
 }
 
 // -----
@@ -805,6 +854,48 @@ pub(crate) enum Difference {
 
     /// 3-point one-sided, from the points at -h and -2h
     Backward,
+}
+
+/// An edge of an SGP4 branch chosen from the elements
+///
+/// Each edge has a smooth edge function of the elements whose sign gives the
+/// side, from the same Brouwer quantities SGP4 tests ([`edge_value`]). An
+/// edge is live where crossing it changes the model ([`edge_live`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edge {
+    /// Deep space: period minus 225 minutes
+    DeepSpace,
+
+    /// Lower end of the whole day resonance window in Brouwer n
+    WholeDayLow,
+
+    /// Upper end of the whole day resonance window in Brouwer n
+    WholeDayHigh,
+
+    /// Lower end of the half day resonance window in Brouwer n
+    HalfDayLow,
+
+    /// Upper end of the half day resonance window in Brouwer n
+    HalfDayHigh,
+
+    /// Half day resonance eccentricity, e = 0.5
+    HalfDayEccentricity,
+
+    /// Simplified drag, perigee height 220 km
+    SimplifiedDrag,
+
+    /// C3 drag term, e = 1e-4
+    C3,
+
+    /// Lunisolar RAAN rate at an inclination of 3 deg
+    RaanRateLow,
+
+    /// Lunisolar RAAN rate at an inclination of 177 deg
+    RaanRateHigh,
+
+    /// Half day resonance coefficient band; the index into
+    /// [`HALF_DAY_BAND_E`]
+    HalfDayBand(usize),
 }
 
 // ------
@@ -1118,6 +1209,48 @@ const RANK_TOLERANCE: f64 = 1e-4;
 /// the LM convergence tests they end with costs of 1e-19 to 2e-18 and all
 /// stop by the step test.
 const CONVERGENCE_FLOOR: f64 = 1e-18;
+
+/// Every edge of the branches SGP4 chooses from the elements
+const EDGES: [Edge; 13] = [
+    Edge::DeepSpace,
+    Edge::WholeDayLow,
+    Edge::WholeDayHigh,
+    Edge::HalfDayLow,
+    Edge::HalfDayHigh,
+    Edge::HalfDayEccentricity,
+    Edge::SimplifiedDrag,
+    Edge::C3,
+    Edge::RaanRateLow,
+    Edge::RaanRateHigh,
+    Edge::HalfDayBand(0),
+    Edge::HalfDayBand(1),
+    Edge::HalfDayBand(2),
+];
+
+/// Most edges a Levenberg-Marquardt run is held against at once
+const MAX_ACTIVE_EDGES: usize = 3;
+
+/// Offset of a held point from an active edge, in column-scaled units
+///
+/// The run holds the edge function at this distance along its gradient on
+/// its own side, so the point's own branches stay those the run holds. With
+/// the branches forced, finite differences may cross the edge, so the offset
+/// can be far below a step: it changes the cost by a negligible amount.
+const EDGE_OFFSET: f64 = 1e-6;
+
+/// Newton moves that put a point back at its active edges' targets
+const EDGE_PULL_MOVES: usize = 8;
+
+/// Distance from an edge, in sigmas, within which the other side is also fit
+///
+/// Measured: where the other side won, a result in the interior was at most
+/// 2.2 sigma from the edge.
+const EDGE_TRIGGER: f64 = 3.0;
+
+/// Smallest singular value of a constrained step, relative to the largest
+///
+/// Directions below it are the ones the active edges remove.
+const EDGE_SINGULAR_FLOOR: f64 = 1e-12;
 
 // ---------
 // Functions
@@ -1973,7 +2106,7 @@ pub(crate) fn starting_guess(
             elements: guess.elements,
             bstar,
             retrograde_factor: guess.retrograde_factor,
-            mode: mode_flags(&guess.sgp4),
+            branches: guess.sgp4.branches,
             n0,
             noise: noise_factors(observations, n0),
             sgp4: guess.sgp4,
@@ -2020,7 +2153,7 @@ pub(crate) fn starting_guess(
         elements: winner.guess.elements,
         bstar,
         retrograde_factor: winner.guess.retrograde_factor,
-        mode: mode_flags(&winner.guess.sgp4),
+        branches: winner.guess.sgp4.branches,
         n0,
         noise,
         sgp4: winner.guess.sgp4.clone(),
@@ -2044,21 +2177,6 @@ pub(crate) fn prior_center(opts: &FitOptions) -> f64 {
     opts.bstar_prior_center
         .or(opts.initial_guess.as_ref().map(|gp| gp.bstar))
         .unwrap_or(0.0)
-}
-
-/// Mode flags of an initialized propagator
-///
-/// # Arguments
-/// * `sgp4` - The propagator
-///
-/// # Returns
-/// * `mode` - Its deep-space, whole-day and half-day resonance flags
-pub(crate) fn mode_flags(sgp4: &Sgp4) -> ModeFlags {
-    ModeFlags {
-        deep_space: sgp4.deep_space,
-        whole_day_resonance: sgp4.whole_day_resonance,
-        half_day_resonance: sgp4.half_day_resonance,
-    }
 }
 
 /// GP element set from mean equinoctial elements
@@ -3281,7 +3399,7 @@ pub(crate) fn lm_problem<'a>(
             .collect(),
         epoch: guess.sgp4.gp.epoch_datetime,
         retrograde_factor: guess.retrograde_factor,
-        mode: guess.mode,
+        branches: guess.branches,
         bstar_center: guess.bstar,
         bstar_width: opts.bstar_prior_width,
         wgs: opts.wgs.unwrap_or(WGS72),
@@ -3301,7 +3419,34 @@ pub(crate) fn unknowns(elements: &EquinoctialElements, bstar: f64) -> [f64; UNKN
     [e[0], e[1], e[2], e[3], e[4], e[5], bstar]
 }
 
-/// Propagator for a point in the unknowns, held to the fit's mode flags
+/// Element set for a point in the unknowns
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The unknowns
+///
+/// # Returns
+/// * `Some(gp)` - The element set at the fit epoch
+/// * `None` - If an unknown isn't finite
+fn point_element_set(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<GenPerturbElementSet> {
+    if x.iter().any(|c| !c.is_finite()) {
+        return None;
+    }
+    let elements = vector_elements(&core::array::from_fn(|k| x[k]));
+    Some(element_set(
+        &elements,
+        problem.retrograde_factor,
+        x[BSTAR_INDEX],
+        &problem.epoch,
+    ))
+}
+
+/// Propagator for a point in the unknowns, with the held branches forced
+///
+/// SGP4 uses the run's branch choices wherever the point is, so the model is
+/// smooth across the edges the run holds and finite differences may cross
+/// them. Whether the point itself is on the held side is
+/// [`on_held_side`].
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -3309,21 +3454,72 @@ pub(crate) fn unknowns(elements: &EquinoctialElements, bstar: f64) -> [f64; UNKN
 ///
 /// # Returns
 /// * `Some(sgp4)` - SGP4 initialized from `x` at the fit epoch
-/// * `None` - If an unknown isn't finite, SGP4 rejects the elements, or the
-///   elements fall on the other side of a mode boundary from the held flags
+/// * `None` - If an unknown isn't finite or SGP4 rejects the elements
 pub(crate) fn held_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
-    if x.iter().any(|c| !c.is_finite()) {
-        return None;
+    let gp = point_element_set(problem, x)?;
+    init_sgp4_with_branches(&gp, Some(&problem.wgs), &problem.branches).ok()
+}
+
+/// Propagator for a point in the unknowns, with the branches its elements choose
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The unknowns
+///
+/// # Returns
+/// * `Some(sgp4)` - SGP4 initialized from `x` at the fit epoch, as
+///   [`init_sgp4`] does
+/// * `None` - If an unknown isn't finite or SGP4 rejects the elements
+pub(crate) fn natural_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
+    let gp = point_element_set(problem, x)?;
+    init_sgp4(&gp, Some(&problem.wgs)).ok()
+}
+
+/// Whether a point's elements choose the branches the run holds
+///
+/// Only live branches are compared ([`live_branches`]), so the forced model
+/// and ordinary SGP4 agree at such a point.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The unknowns
+///
+/// # Returns
+/// * `on_side` - True if SGP4 initializes at `x` with the held live branches
+pub(crate) fn on_held_side(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> bool {
+    natural_propagator(problem, x)
+        .is_some_and(|s| live_branches(&s.branches) == live_branches(&problem.branches))
+}
+
+/// The branch choices that change the model
+///
+/// A choice that SGP4 doesn't read under the other choices is set to a fixed
+/// value: simplified drag outside deep space only, the C3 terms only outside
+/// deep space without simplified drag, the lunisolar RAAN rate only in deep
+/// space, and the half day band only under half day resonance. Two element
+/// sets with equal live branches use the same SGP4 formulas.
+///
+/// # Arguments
+/// * `branches` - The branch choices
+///
+/// # Returns
+/// * `live` - The choices, with those that don't change the model cleared
+pub(crate) fn live_branches(branches: &Branches) -> Branches {
+    let near = !branches.deep_space;
+    let simplified = near && branches.simplified_drag;
+    Branches {
+        deep_space: branches.deep_space,
+        whole_day_resonance: branches.whole_day_resonance,
+        half_day_resonance: branches.half_day_resonance,
+        simplified_drag: simplified,
+        c3_terms: near && !simplified && branches.c3_terms,
+        raan_rate: branches.deep_space && branches.raan_rate,
+        half_day_band: if branches.half_day_resonance {
+            branches.half_day_band
+        } else {
+            0
+        },
     }
-    let elements = vector_elements(&core::array::from_fn(|k| x[k]));
-    let gp = element_set(
-        &elements,
-        problem.retrograde_factor,
-        x[BSTAR_INDEX],
-        &problem.epoch,
-    );
-    let sgp4 = init_sgp4(&gp, Some(&problem.wgs)).ok()?;
-    (mode_flags(&sgp4) == problem.mode).then_some(sgp4)
 }
 
 /// Whitened residuals and the B* prior row at a point
@@ -3341,7 +3537,8 @@ pub(crate) fn held_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Optio
 /// * `Some(b)` - The residual vector, 3 or 6 rows per kept observation and
 ///   one prior row
 /// * `None` - If [`held_propagator`] fails, SGP4 fails at a kept observation
-///   time, or a residual isn't finite
+///   time, or a residual isn't finite. The point needn't be on the held side;
+///   the held branches are forced
 pub(crate) fn whitened_residuals(
     problem: &LmProblem,
     kept: &[usize],
@@ -3393,10 +3590,10 @@ pub(crate) fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNO
 /// Jacobian of the whitened residuals by finite differences
 ///
 /// Builds A of equation 5 of the fit plan, A = -db/dx, one column per
-/// unknown. Each column is a central difference; where a point at -h or +h
-/// can't be evaluated (SGP4 fails, or it crosses a held mode boundary), the
-/// 3-point one-sided difference on the other side is used instead, which
-/// keeps O(h^2) accuracy. The prior row is set exactly: 1/sigma_B in the B*
+/// unknown. Each column is a central difference with the held branches
+/// forced, so a difference across an edge sees no jump; where SGP4 fails at
+/// the point at -h or +h, the 3-point one-sided difference on the other side
+/// is used instead, which keeps O(h^2) accuracy. The prior row is set exactly: 1/sigma_B in the B*
 /// column and 0 elsewhere.
 ///
 /// # Arguments
@@ -3608,16 +3805,28 @@ pub(crate) fn damping_after_accept(mu: f64, gain: f64) -> f64 {
 
 /// Levenberg-Marquardt fit of the unknowns to the kept observations
 ///
-/// Algorithm steps 4 and 5 of the fit plan. Each iteration builds the
-/// Jacobian at the current point, linearizes, and first tests the
-/// Gauss-Newton step (equation 7); if it passes, the run has converged at the
-/// current point. Otherwise damped steps from the same factors are tried,
-/// with mu raised by nu (which doubles) after each rejection, until one
-/// lowers the cost: a step is accepted if its gain ratio r, the actual over
-/// the predicted reduction, is positive. A trial point SGP4 can't evaluate,
-/// or that crosses a held mode boundary, is rejected like any other, as is a
-/// step whose predicted reduction isn't positive. mu starts at
-/// `initial_damping` and nu at 2 in every run.
+/// Algorithm steps 4 and 5 of the fit plan, holding the branch choices of
+/// `problem`. Each iteration builds the Jacobian at the current point with
+/// the held branches forced, linearizes, and first tests the Gauss-Newton
+/// step (equation 7); if it passes, the run has converged at the current
+/// point. Otherwise damped steps from the same factors are tried, with mu
+/// raised by nu (which doubles) after each rejection, until one lowers the
+/// cost: a step is accepted if its gain ratio r, the actual over the
+/// predicted reduction, is positive. A trial point SGP4 can't evaluate is
+/// rejected like any other, as is a step whose predicted reduction isn't
+/// positive. mu starts at `initial_damping` and nu at 2 in every run.
+///
+/// A trial point whose elements choose other live branches is rejected, and
+/// the live edges it crossed become active, up to [`MAX_ACTIVE_EDGES`]; the
+/// same damping is then tried again. Later steps hold each active edge
+/// function at a target a hair on the run's side ([`constrained_step`]), so
+/// the run slides along the edge. A point closer to an active edge than half
+/// its target is first moved out to it, without the gain test, because the
+/// fixed move onto the targets could otherwise make every predicted
+/// reduction negative. An edge is released when the undamped Gauss-Newton
+/// step leaves it, into the run's side. With active edges, the step test
+/// uses the predicted reduction of the undamped constrained step in place of
+/// the Gauss-Newton step's.
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -3626,8 +3835,10 @@ pub(crate) fn damping_after_accept(mu: f64, gain: f64) -> f64 {
 /// * `opts` - The fit options, for the iteration cap, tolerance and damping
 ///
 /// # Returns
-/// * `run` - The last accepted point, its cost, the Jacobian builds and the
-///   reason the run stopped
+/// * `run` - The last accepted point, its cost, the Jacobian builds, the
+///   edges it is held against and the reason the run stopped. `StartFailed`
+///   if the starting point doesn't choose the held branches or SGP4 can't
+///   evaluate it
 pub(crate) fn levenberg_marquardt(
     problem: &LmProblem,
     kept: &[usize],
@@ -3639,7 +3850,11 @@ pub(crate) fn levenberg_marquardt(
         cost: f64::INFINITY,
         iterations: 0,
         status: LmStatus::StartFailed,
+        active: Vec::new(),
     };
+    if !on_held_side(problem, x0) {
+        return run;
+    }
     let Some(mut b) = whitened_residuals(problem, kept, x0) else {
         return run;
     };
@@ -3651,7 +3866,7 @@ pub(crate) fn levenberg_marquardt(
 
     let mut mu = opts.initial_damping;
     let mut nu = 2.0;
-    loop {
+    'iterations: loop {
         if run.iterations == opts.max_iterations {
             run.status = LmStatus::IterationLimit;
             return run;
@@ -3663,36 +3878,113 @@ pub(crate) fn levenberg_marquardt(
             return run;
         };
         let lin = linearize(&mut a, &b);
-        if step_converged(&lin, run.cost, b.len(), opts.tolerance) {
-            run.status = LmStatus::Converged;
+
+        // Release the edges the Gauss-Newton step leaves, into the run's side
+        let Some(rows) = edge_rows(problem, &run.x, &steps, &lin.scale, &run.active) else {
+            run.status = LmStatus::JacobianFailed;
             return run;
+        };
+        let gauss_newton = damped_step(&lin.svd, &lin.c, 0.0);
+        let (active, mut rows): (Vec<ActiveEdge>, Vec<EdgeRow>) = run
+            .active
+            .iter()
+            .zip(rows)
+            .filter(|(held, row)| held.side * dot_unknowns(&row.gradient, &gauss_newton) <= 0.0)
+            .map(|(held, row)| (*held, row))
+            .unzip();
+        run.active = active;
+
+        // Move out to the target of an edge held too closely
+        if too_close(&rows, &run.active) {
+            let Some((x, restored)) =
+                restore_offsets(problem, kept, &run.x, &rows, &run.active, &lin.scale)
+            else {
+                run.status = LmStatus::JacobianFailed;
+                return run;
+            };
+            run.x = x;
+            run.cost = sum_of_squares(&restored);
+            b = restored;
+            continue;
+        }
+
+        // Step test, within the active edges if there are any
+        if full_rank(&lin) {
+            let passed = if run.active.is_empty() {
+                step_converged(&lin, run.cost, b.len(), opts.tolerance)
+            } else {
+                constrained_converged(&lin, &rows, run.cost, b.len(), opts.tolerance)
+            };
+            if passed {
+                run.status = LmStatus::Converged;
+                return run;
+            }
         }
 
         // Damped steps from the same factors until one lowers the cost
+        let here = natural_propagator(problem, &run.x);
+        let c_sq: f64 = lin.c.iter().map(|c| c * c).sum();
         loop {
             if mu > opts.max_damping {
                 run.status = LmStatus::DampingLimit;
                 return run;
             }
-            let scaled = damped_step(&lin.svd, &lin.c, mu);
-            let predicted: f64 = scaled
-                .iter()
-                .zip(&lin.gradient)
-                .map(|(d, g)| d * (mu * d + g))
-                .sum();
-            if is_positive(predicted) {
-                let trial: [f64; UNKNOWNS] =
-                    core::array::from_fn(|k| run.x[k] + scaled[k] / lin.scale[k]);
-                if let Some(trial_b) = whitened_residuals(problem, kept, &trial) {
-                    let trial_cost = sum_of_squares(&trial_b);
-                    let gain = (run.cost - trial_cost) / predicted;
-                    if gain > 0.0 {
-                        run.x = trial;
-                        run.cost = trial_cost;
-                        b = trial_b;
-                        mu = damping_after_accept(mu, gain);
-                        nu = 2.0;
-                        break;
+            if let Some((delta, model)) = constrained_step(&lin, &rows, mu) {
+                let predicted = c_sq - model;
+                if is_positive(predicted) {
+                    let trial: [f64; UNKNOWNS] =
+                        core::array::from_fn(|k| run.x[k] + delta[k] / lin.scale[k]);
+                    match evaluate_trial(problem, kept, trial, &rows, &run.active, &lin.scale) {
+                        Trial::Evaluated(x, trial_b) => {
+                            let trial_cost = sum_of_squares(&trial_b);
+                            let gain = (run.cost - trial_cost) / predicted;
+                            if gain > 0.0 {
+                                run.x = x;
+                                run.cost = trial_cost;
+                                b = trial_b;
+                                mu = damping_after_accept(mu, gain);
+                                nu = 2.0;
+                                continue 'iterations;
+                            }
+                        }
+                        Trial::Crossed(there) => {
+                            let added = here
+                                .as_ref()
+                                .map(|h| crossed_edges(h, &there, &run.active))
+                                .unwrap_or_default();
+                            if !added.is_empty()
+                                && run.active.len() + added.len() <= MAX_ACTIVE_EDGES
+                            {
+                                run.active.extend(added);
+                                let Some(new_rows) =
+                                    edge_rows(problem, &run.x, &steps, &lin.scale, &run.active)
+                                else {
+                                    run.status = LmStatus::JacobianFailed;
+                                    return run;
+                                };
+                                rows = new_rows;
+                                if too_close(&rows, &run.active) {
+                                    let Some((x, restored)) = restore_offsets(
+                                        problem,
+                                        kept,
+                                        &run.x,
+                                        &rows,
+                                        &run.active,
+                                        &lin.scale,
+                                    ) else {
+                                        run.status = LmStatus::JacobianFailed;
+                                        return run;
+                                    };
+                                    run.x = x;
+                                    run.cost = sum_of_squares(&restored);
+                                    b = restored;
+                                    continue 'iterations;
+                                }
+                                // The same damping, now along the edges
+                                continue;
+                            }
+                        }
+                        Trial::Failed => {}
                     }
                 }
             }
@@ -3700,6 +3992,671 @@ pub(crate) fn levenberg_marquardt(
             nu *= 2.0;
         }
     }
+}
+
+/// Outcome of evaluating a trial point
+enum Trial {
+    /// The point, moved onto its active edges' targets, and its residuals
+    Evaluated([f64; UNKNOWNS], Vec<f64>),
+
+    /// The point's elements choose other live branches; their propagator
+    Crossed(Box<Sgp4>),
+
+    /// SGP4 can't evaluate the point, or it can't be put on its targets
+    Failed,
+}
+
+/// Evaluate a trial point of a Levenberg-Marquardt run
+///
+/// The point is first moved back onto the targets of the active edges, then
+/// checked against the held branches.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `trial` - The trial point
+/// * `rows` - The active edges linearized at the current point
+/// * `active` - The active edges
+/// * `scale` - The column scales of the linearization
+///
+/// # Returns
+/// * `trial` - The outcome
+fn evaluate_trial(
+    problem: &LmProblem,
+    kept: &[usize],
+    trial: [f64; UNKNOWNS],
+    rows: &[EdgeRow],
+    active: &[ActiveEdge],
+    scale: &[f64; UNKNOWNS],
+) -> Trial {
+    let Some(x) = pull_onto_edges(problem, trial, rows, active, scale) else {
+        return Trial::Failed;
+    };
+    let Some(there) = natural_propagator(problem, &x) else {
+        return Trial::Failed;
+    };
+    if live_branches(&there.branches) != live_branches(&problem.branches) {
+        return Trial::Crossed(Box::new(there));
+    }
+    match whitened_residuals(problem, kept, &x) {
+        Some(b) => Trial::Evaluated(x, b),
+        None => Trial::Failed,
+    }
+}
+
+/// Edge function value at a propagator
+///
+/// A smooth function of the elements whose sign gives the side of the edge,
+/// from the same Brouwer quantities SGP4 tests. It doesn't depend on the
+/// branch choices, so a propagator with forced branches gives the same value.
+///
+/// # Arguments
+/// * `sgp4` - The propagator
+/// * `edge` - The edge
+///
+/// # Returns
+/// * `g` - The edge function value: period \[min\], Brouwer n \[rad/min\],
+///   perigee height \[km\], e, or inclination \[rad\], relative to the edge
+pub(crate) fn edge_value(sgp4: &Sgp4, edge: Edge) -> f64 {
+    let b = &sgp4.brouwer0;
+    match edge {
+        Edge::DeepSpace => b.period - DEEP_SPACE_PERIOD,
+        Edge::WholeDayLow => b.n - WHOLE_DAY_N.0,
+        Edge::WholeDayHigh => WHOLE_DAY_N.1 - b.n,
+        Edge::HalfDayLow => b.n - HALF_DAY_N.0,
+        Edge::HalfDayHigh => HALF_DAY_N.1 - b.n,
+        Edge::HalfDayEccentricity => b.e - HALF_DAY_E,
+        Edge::SimplifiedDrag => sgp4.atm_params.hp - SIMPLIFIED_DRAG_HP,
+        Edge::C3 => b.e - C3_E,
+        Edge::RaanRateLow => b.i - deg2rad(RAAN_RATE_I),
+        Edge::RaanRateHigh => PI - deg2rad(RAAN_RATE_I) - b.i,
+        Edge::HalfDayBand(k) => b.e - HALF_DAY_BAND_E[k],
+    }
+}
+
+/// Whether crossing an edge changes the model at a point
+///
+/// # Arguments
+/// * `sgp4` - The propagator of the point, with the branches its elements
+///   choose
+/// * `edge` - The edge
+///
+/// # Returns
+/// * `live` - True if the branch on the other side uses other formulas
+pub(crate) fn edge_live(sgp4: &Sgp4, edge: Edge) -> bool {
+    let branches = &sgp4.branches;
+    let near = !branches.deep_space;
+    match edge {
+        Edge::DeepSpace | Edge::WholeDayLow | Edge::WholeDayHigh => true,
+        Edge::HalfDayLow | Edge::HalfDayHigh => sgp4.brouwer0.e >= HALF_DAY_E,
+        Edge::HalfDayEccentricity => (HALF_DAY_N.0..=HALF_DAY_N.1).contains(&sgp4.brouwer0.n),
+        Edge::SimplifiedDrag => near,
+        Edge::C3 => near && !branches.simplified_drag,
+        Edge::RaanRateLow | Edge::RaanRateHigh => branches.deep_space,
+        Edge::HalfDayBand(_) => branches.half_day_resonance,
+    }
+}
+
+/// Live edges a step from one point to another crossed
+///
+/// # Arguments
+/// * `here` - The propagator of the current point
+/// * `there` - The propagator of the trial point
+/// * `active` - The edges already active
+///
+/// # Returns
+/// * `crossed` - Each newly crossed edge with the current point's side
+fn crossed_edges(here: &Sgp4, there: &Sgp4, active: &[ActiveEdge]) -> Vec<ActiveEdge> {
+    EDGES
+        .iter()
+        .filter(|&&edge| {
+            edge_live(here, edge)
+                && !active.iter().any(|a| a.edge == edge)
+                && edge_value(here, edge).signum() != edge_value(there, edge).signum()
+        })
+        .map(|&edge| ActiveEdge {
+            edge,
+            side: edge_value(here, edge).signum(),
+        })
+        .collect()
+}
+
+/// Gradient of an edge function in the column-scaled unknowns
+///
+/// Central differences with the steps of the Jacobian; the edge function has
+/// no jump, so the differences may cross the edge.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The point
+/// * `steps` - The finite-difference steps, from [`difference_steps`]
+/// * `scale` - The column scales of the linearization
+/// * `edge` - The edge
+///
+/// # Returns
+/// * `Some(gradient)` - dg/dy, with y = D*x
+/// * `None` - If SGP4 fails at a difference point
+fn edge_gradient(
+    problem: &LmProblem,
+    x: &[f64; UNKNOWNS],
+    steps: &[f64; UNKNOWNS],
+    scale: &[f64; UNKNOWNS],
+    edge: Edge,
+) -> Option<[f64; UNKNOWNS]> {
+    let mut gradient = [0.0; UNKNOWNS];
+    for k in 0..UNKNOWNS {
+        let h = (x[k] + steps[k]) - x[k];
+        let at = |offset: f64| {
+            let mut xp = *x;
+            xp[k] += offset * h;
+            held_propagator(problem, &xp).map(|s| edge_value(&s, edge))
+        };
+        gradient[k] = (at(1.0)? - at(-1.0)?) / (2.0 * h) / scale[k];
+    }
+    gradient.iter().all(|g| g.is_finite()).then_some(gradient)
+}
+
+/// Linearize the active edges at a point
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The point
+/// * `steps` - The finite-difference steps, from [`difference_steps`]
+/// * `scale` - The column scales of the linearization
+/// * `active` - The active edges
+///
+/// # Returns
+/// * `Some(rows)` - One row per active edge, its target [`EDGE_OFFSET`]
+///   along the gradient on the run's side
+/// * `None` - If SGP4 fails at the point or a difference point
+fn edge_rows(
+    problem: &LmProblem,
+    x: &[f64; UNKNOWNS],
+    steps: &[f64; UNKNOWNS],
+    scale: &[f64; UNKNOWNS],
+    active: &[ActiveEdge],
+) -> Option<Vec<EdgeRow>> {
+    if active.is_empty() {
+        return Some(Vec::new());
+    }
+    let sgp4 = held_propagator(problem, x)?;
+    active
+        .iter()
+        .map(|held| {
+            let gradient = edge_gradient(problem, x, steps, scale, held.edge)?;
+            Some(EdgeRow {
+                gradient,
+                value: edge_value(&sgp4, held.edge),
+                target: held.side * EDGE_OFFSET * sqrt(dot_unknowns(&gradient, &gradient)),
+            })
+        })
+        .collect()
+}
+
+/// Orthonormal basis of the edge gradients and the move onto the targets
+///
+/// Gram-Schmidt on the gradients, then the minimum-norm move delta_p with
+/// g_i^T*delta_p = d_i for every edge.
+///
+/// # Arguments
+/// * `rows` - The active edges, at most [`MAX_ACTIVE_EDGES`]
+/// * `d` - The change wanted in each edge function
+///
+/// # Returns
+/// * `Some((q, delta_p))` - The basis vectors and the move
+/// * `None` - If the gradients are linearly dependent or there are too many
+fn edge_basis(rows: &[EdgeRow], d: &[f64]) -> Option<(Vec<[f64; UNKNOWNS]>, [f64; UNKNOWNS])> {
+    if rows.len() > MAX_ACTIVE_EDGES {
+        return None;
+    }
+    let mut q: Vec<[f64; UNKNOWNS]> = Vec::with_capacity(rows.len());
+    let mut r = [[0.0; MAX_ACTIVE_EDGES]; MAX_ACTIVE_EDGES];
+    for (j, row) in rows.iter().enumerate() {
+        let mut w = row.gradient;
+        for (l, ql) in q.iter().enumerate() {
+            let c = dot_unknowns(ql, &row.gradient);
+            r[l][j] = c;
+            for (wt, qt) in w.iter_mut().zip(ql) {
+                *wt -= c * qt;
+            }
+        }
+        let length = sqrt(dot_unknowns(&w, &w));
+        // A NaN length counts as dependent
+        if length.is_nan() || length <= 1e-9 * sqrt(dot_unknowns(&row.gradient, &row.gradient)) {
+            return None;
+        }
+        r[j][j] = length;
+        q.push(core::array::from_fn(|t| w[t] / length));
+    }
+
+    // G = Q*R, so G^T*delta = d gives R^T*(Q^T*delta) = d
+    let mut z = [0.0; MAX_ACTIVE_EDGES];
+    for j in 0..rows.len() {
+        let s: f64 = (0..j).map(|l| r[l][j] * z[l]).sum();
+        z[j] = (d[j] - s) / r[j][j];
+    }
+    let move_p = core::array::from_fn(|t| (0..rows.len()).map(|j| q[j][t] * z[j]).sum());
+    Some((q, move_p))
+}
+
+/// Damped step with the active edges held at their targets
+///
+/// In the column-scaled unknowns, the model cost of a step delta is
+/// ||S*V^T*delta - c||^2. With Q an orthonormal basis of the active edge
+/// gradients and P = I - Q*Q^T, the step is the minimum-norm move delta_p
+/// onto the targets plus P*w, with w the damped least-squares solution of
+/// S*V^T*P*w = c - S*V^T*delta_p, from an SVD of the 7 x 7 S*V^T*P. Singular
+/// values below [`EDGE_SINGULAR_FLOOR`] of the largest are the directions the
+/// edges remove and are skipped. With no active edges this is the ordinary
+/// damped step.
+///
+/// # Arguments
+/// * `lin` - The linearization at the current point
+/// * `rows` - The active edges linearized at the current point
+/// * `mu` - The damping parameter, 0 or greater
+///
+/// # Returns
+/// * `Some((delta, model))` - The step and its model cost
+/// * `None` - If the edge gradients are dependent or the step isn't finite
+fn constrained_step(
+    lin: &Linearization,
+    rows: &[EdgeRow],
+    mu: f64,
+) -> Option<([f64; UNKNOWNS], f64)> {
+    let m: [[f64; UNKNOWNS]; UNKNOWNS] =
+        core::array::from_fn(|i| core::array::from_fn(|k| lin.svd.sigma[i] * lin.svd.v[k][i]));
+    let model = |delta: &[f64; UNKNOWNS]| -> f64 {
+        (0..UNKNOWNS)
+            .map(|i| {
+                let v = dot_unknowns(&m[i], delta) - lin.c[i];
+                v * v
+            })
+            .sum()
+    };
+    if rows.is_empty() {
+        let delta = damped_step(&lin.svd, &lin.c, mu);
+        return delta
+            .iter()
+            .all(|v| v.is_finite())
+            .then(|| (delta, model(&delta)));
+    }
+    let d: Vec<f64> = rows.iter().map(|r| r.target - r.value).collect();
+    let (q, move_p) = edge_basis(rows, &d)?;
+    let project = |v: &[f64; UNKNOWNS]| -> [f64; UNKNOWNS] {
+        let mut out = *v;
+        for ql in &q {
+            let c = dot_unknowns(ql, v);
+            for (o, qt) in out.iter_mut().zip(ql) {
+                *o -= c * qt;
+            }
+        }
+        out
+    };
+
+    // B = S*V^T*P, column by column
+    let mut b = [[0.0; UNKNOWNS]; UNKNOWNS];
+    for col in 0..UNKNOWNS {
+        let mut e = [0.0; UNKNOWNS];
+        e[col] = 1.0;
+        let pe = project(&e);
+        for (i, row) in b.iter_mut().enumerate() {
+            row[col] = dot_unknowns(&m[i], &pe);
+        }
+    }
+    let rhs: [f64; UNKNOWNS] = core::array::from_fn(|i| lin.c[i] - dot_unknowns(&m[i], &move_p));
+    let svd = jacobi_svd(&b);
+    let cb = svd_project(&svd, &rhs);
+    let mut w = [0.0; UNKNOWNS];
+    for j in 0..UNKNOWNS {
+        let s = svd.sigma[j];
+        if s.is_nan() || s <= EDGE_SINGULAR_FLOOR * svd.sigma[0] {
+            continue;
+        }
+        let weight = s / (s * s + mu) * cb[j];
+        for (wt, vrow) in w.iter_mut().zip(&svd.v) {
+            *wt += weight * vrow[j];
+        }
+    }
+    let pw = project(&w);
+    let delta: [f64; UNKNOWNS] = core::array::from_fn(|t| move_p[t] + pw[t]);
+    let cost = model(&delta);
+    (delta.iter().all(|v| v.is_finite()) && cost.is_finite()).then_some((delta, cost))
+}
+
+/// Step test within the active edges
+///
+/// Equation 7 with the model reduction of the undamped constrained step,
+/// ||c||^2 minus its model cost, in place of the Gauss-Newton step's ||c||^2.
+///
+/// # Arguments
+/// * `lin` - The linearization at the iterate
+/// * `rows` - The active edges linearized at the iterate
+/// * `cost` - The cost J at the iterate
+/// * `rows_b` - The number of rows of b, the prior row included
+/// * `tolerance` - The `tolerance` option
+///
+/// # Returns
+/// * `converged` - True if the iterate passes the test
+fn constrained_converged(
+    lin: &Linearization,
+    rows: &[EdgeRow],
+    cost: f64,
+    rows_b: usize,
+    tolerance: f64,
+) -> bool {
+    let dof = rows_b.saturating_sub(UNKNOWNS).max(1) as f64;
+    let threshold = (tolerance * tolerance * cost / dof).max(CONVERGENCE_FLOOR);
+    let c_sq: f64 = lin.c.iter().map(|c| c * c).sum();
+    constrained_step(lin, rows, 0.0).is_some_and(|(_, model)| c_sq - model <= threshold)
+}
+
+/// Whether the current point is closer to an active edge than half its target
+///
+/// # Arguments
+/// * `rows` - The active edges linearized at the point
+/// * `active` - The active edges
+///
+/// # Returns
+/// * `close` - True if any edge function is below half its target on the
+///   run's side
+fn too_close(rows: &[EdgeRow], active: &[ActiveEdge]) -> bool {
+    rows.iter().zip(active).any(|(row, held)| {
+        let offset = held.side * row.value;
+        offset.is_nan() || offset < 0.5 * abs(row.target)
+    })
+}
+
+/// Newton moves along the edge gradients onto the active edges' targets
+///
+/// Each move is the minimum-norm change, in the column-scaled unknowns, that
+/// puts every linearized edge function at its target. It stops once each is
+/// on the run's side within half its target of it.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The point
+/// * `rows` - The active edges linearized at the current point
+/// * `active` - The active edges
+/// * `scale` - The column scales of the linearization
+///
+/// # Returns
+/// * `Some(x)` - The moved point
+/// * `None` - If SGP4 fails or the moves don't reach the targets
+fn pull_onto_edges(
+    problem: &LmProblem,
+    mut x: [f64; UNKNOWNS],
+    rows: &[EdgeRow],
+    active: &[ActiveEdge],
+    scale: &[f64; UNKNOWNS],
+) -> Option<[f64; UNKNOWNS]> {
+    if rows.is_empty() {
+        return Some(x);
+    }
+    for _ in 0..EDGE_PULL_MOVES {
+        let sgp4 = held_propagator(problem, &x)?;
+        let values: Vec<f64> = active.iter().map(|a| edge_value(&sgp4, a.edge)).collect();
+        let placed = rows
+            .iter()
+            .zip(active)
+            .zip(&values)
+            .all(|((row, held), g)| {
+                held.side * g > 0.0 && abs(row.target - g) <= 0.5 * abs(row.target)
+            });
+        if placed {
+            return Some(x);
+        }
+        let d: Vec<f64> = rows
+            .iter()
+            .zip(&values)
+            .map(|(row, g)| row.target - g)
+            .collect();
+        let (_, delta) = edge_basis(rows, &d)?;
+        for k in 0..UNKNOWNS {
+            x[k] += delta[k] / scale[k];
+        }
+    }
+    let sgp4 = held_propagator(problem, &x)?;
+    active
+        .iter()
+        .all(|a| a.side * edge_value(&sgp4, a.edge) > 0.0)
+        .then_some(x)
+}
+
+/// Move the current point out to its active edges' targets
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `x` - The current point
+/// * `rows` - The active edges linearized at the point
+/// * `active` - The active edges
+/// * `scale` - The column scales of the linearization
+///
+/// # Returns
+/// * `Some((x, b))` - The moved point, on the held side, and its residuals
+/// * `None` - If the point can't be moved or evaluated
+fn restore_offsets(
+    problem: &LmProblem,
+    kept: &[usize],
+    x: &[f64; UNKNOWNS],
+    rows: &[EdgeRow],
+    active: &[ActiveEdge],
+    scale: &[f64; UNKNOWNS],
+) -> Option<([f64; UNKNOWNS], Vec<f64>)> {
+    let moved = pull_onto_edges(problem, *x, rows, active, scale)?;
+    if !on_held_side(problem, &moved) {
+        return None;
+    }
+    Some((moved, whitened_residuals(problem, kept, &moved)?))
+}
+
+/// Distance of a point from an edge, in sigmas
+///
+/// |g| over the standard deviation of g under the scaled covariance
+/// s^2*(A~^T*A~)^-1, s^2 = J/max(rows - p, 1). A direction the data don't
+/// determine gives distance 0.
+///
+/// # Arguments
+/// * `lin` - The linearization at the point
+/// * `row` - The edge linearized at the point
+/// * `cost` - The cost J at the point
+/// * `rows_b` - The number of rows of b, the prior row included
+///
+/// # Returns
+/// * `distance` - The distance from the edge \[sigma\]
+fn edge_distance(lin: &Linearization, row: &EdgeRow, cost: f64, rows_b: usize) -> f64 {
+    let dof = rows_b.saturating_sub(UNKNOWNS).max(1) as f64;
+    let variance: f64 = (0..UNKNOWNS)
+        .map(|j| {
+            let p: f64 = (0..UNKNOWNS)
+                .map(|k| lin.svd.v[k][j] * row.gradient[k])
+                .sum();
+            let ratio = p / lin.svd.sigma[j];
+            ratio * ratio
+        })
+        .sum();
+    let distance = abs(row.value) / sqrt(variance * cost / dof);
+    if distance.is_nan() { 0.0 } else { distance }
+}
+
+/// Edges near the result of a run, for a fit on their other side
+///
+/// # Arguments
+/// * `problem` - The fixed data of the run
+/// * `kept` - Input indices of the observations in the fit
+/// * `run` - The run
+///
+/// # Returns
+/// * `Some(scan)` - The nearby edges, nearest first, and the steps, column
+///   scales and rows at the result
+/// * `None` - If the result can't be linearized
+fn nearby_edges(problem: &LmProblem, kept: &[usize], run: &LmRun) -> Option<EdgeScan> {
+    let b = whitened_residuals(problem, kept, &run.x)?;
+    let tau_max = kept
+        .iter()
+        .map(|&j| abs(problem.taus[j]))
+        .fold(0.0, f64::max);
+    let steps = difference_steps(&run.x, tau_max);
+    let mut a = jacobian(problem, kept, &run.x, &b, &steps)?;
+    let lin = linearize(&mut a, &b);
+    let here = natural_propagator(problem, &run.x)?;
+    let mut near: Vec<(f64, Edge)> = Vec::new();
+    for edge in EDGES {
+        if !edge_live(&here, edge) {
+            continue;
+        }
+        let distance = if run.active.iter().any(|a| a.edge == edge) {
+            0.0
+        } else {
+            let side = edge_value(&here, edge).signum();
+            let held = [ActiveEdge { edge, side }];
+            let row = edge_rows(problem, &run.x, &steps, &lin.scale, &held)?;
+            edge_distance(&lin, &row[0], run.cost, b.len())
+        };
+        if distance <= EDGE_TRIGGER {
+            near.push((distance, edge));
+        }
+    }
+    near.sort_by(|p, q| p.0.total_cmp(&q.0));
+    Some(EdgeScan {
+        edges: near.into_iter().map(|(_, edge)| edge).collect(),
+        steps,
+        scale: lin.scale,
+        rows: b.len(),
+    })
+}
+
+/// A starting point a hair across an edge, and the branches it chooses
+///
+/// # Arguments
+/// * `problem` - The fixed data of the run
+/// * `x` - The point to cross from
+/// * `steps` - The finite-difference steps at `x`
+/// * `scale` - The column scales of the linearization at `x`
+/// * `edge` - The edge
+///
+/// # Returns
+/// * `Some((start, branches))` - The point and its branch choices
+/// * `None` - If SGP4 fails, the point can't be placed, or it chooses the
+///   same live branches
+fn across_edge(
+    problem: &LmProblem,
+    x: &[f64; UNKNOWNS],
+    steps: &[f64; UNKNOWNS],
+    scale: &[f64; UNKNOWNS],
+    edge: Edge,
+) -> Option<([f64; UNKNOWNS], Branches)> {
+    let here = natural_propagator(problem, x)?;
+    let held = [ActiveEdge {
+        edge,
+        side: -edge_value(&here, edge).signum(),
+    }];
+    let rows = edge_rows(problem, x, steps, scale, &held)?;
+    let start = pull_onto_edges(problem, *x, &rows, &held, scale)?;
+    let there = natural_propagator(problem, &start)?;
+    (live_branches(&there.branches) != live_branches(&problem.branches))
+        .then_some((start, there.branches))
+}
+
+/// Whether a run's result replaces the best so far
+///
+/// Only if its cost is lower by more than the variance factor of the best,
+/// s^2 = J/max(rows - p, 1). A nearer tie keeps the side fit first: the data
+/// can't tell the sides apart.
+///
+/// # Arguments
+/// * `best` - The best run so far
+/// * `other` - The new run
+/// * `rows_b` - The number of rows of b, the prior row included
+///
+/// # Returns
+/// * `replaces` - True if `other` is better beyond the tie margin
+pub(crate) fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool {
+    let dof = rows_b.saturating_sub(UNKNOWNS).max(1) as f64;
+    other.status != LmStatus::StartFailed && other.cost < best.cost - best.cost / dof
+}
+
+/// Fit on both sides of the edges near a result
+///
+/// Runs Levenberg-Marquardt from `x0` with the branches of `problem`. Then,
+/// for each live edge the result is held against or lies within
+/// [`EDGE_TRIGGER`] sigmas of, nearest first, a second run starts a hair
+/// across that edge and holds the branches it chooses there. The result is
+/// the run with the lowest cost, by [`replaces_best`]. A second run's result
+/// isn't checked for further edges, and two edges aren't crossed at once.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the starting branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The starting point
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `fit` - The chosen run and the branches it held
+pub(crate) fn fit_sides(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> SideFit {
+    let first = levenberg_marquardt(problem, kept, x0, opts);
+    let mut best = SideFit {
+        run: first.clone(),
+        branches: problem.branches,
+    };
+    if first.status == LmStatus::StartFailed {
+        return best;
+    }
+    let Some(scan) = nearby_edges(problem, kept, &first) else {
+        return best;
+    };
+    for &edge in &scan.edges {
+        let Some((start, branches)) =
+            across_edge(problem, &first.x, &scan.steps, &scan.scale, edge)
+        else {
+            continue;
+        };
+        let other = held_to(problem, branches);
+        let run = levenberg_marquardt(&other, kept, &start, opts);
+        if replaces_best(&best.run, &run, scan.rows) {
+            best = SideFit { run, branches };
+        }
+    }
+    best
+}
+
+/// The same problem holding other branch choices
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `branches` - The branch choices to hold
+///
+/// # Returns
+/// * `problem` - A copy holding `branches`
+fn held_to<'a>(problem: &LmProblem<'a>, branches: Branches) -> LmProblem<'a> {
+    LmProblem {
+        observations: problem.observations,
+        noise: problem.noise,
+        taus: problem.taus.clone(),
+        epoch: problem.epoch,
+        retrograde_factor: problem.retrograde_factor,
+        branches,
+        bstar_center: problem.bstar_center,
+        bstar_width: problem.bstar_width,
+        wgs: problem.wgs,
+    }
+}
+
+/// Dot product of two vectors of unknowns
+///
+/// # Arguments
+/// * `a` - The first vector
+/// * `b` - The second vector
+///
+/// # Returns
+/// * `dot` - The sum of the products of the entries
+fn dot_unknowns(a: &[f64; UNKNOWNS], b: &[f64; UNKNOWNS]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Sum of squares of a vector
@@ -5293,7 +6250,7 @@ mod tests {
             let fp = fixed_point(&state.position, &state.velocity, &epoch, 0.0, &WGS72)
                 .expect("loop runs");
             assert!(fp.mismatch < 1.0, "O{}: q = {}", case + 1, fp.mismatch);
-            assert_eq!(mode_flags(&fp.sgp4), mode_flags(&tle));
+            assert_eq!(fp.sgp4.branches, tle.branches);
 
             let gp = element_set(&fp.elements, fp.retrograde_factor, 0.0, &epoch);
             let pairs = [
@@ -5332,7 +6289,7 @@ mod tests {
         )
         .expect("loop runs");
         assert!(fp.mismatch < 1.0, "O5: q = {}", fp.mismatch);
-        assert_eq!(mode_flags(&fp.sgp4), mode_flags(&tle));
+        assert_eq!(fp.sgp4.branches, tle.branches);
 
         // Same root as the TLE, compared in equinoctial elements because the
         // node of a 0.0042-degree orbit is poorly defined
@@ -5437,7 +6394,7 @@ mod tests {
                 got.position[k] - target.position[k]
             }));
             assert!(dr < tol, "source {source_day}, epoch {epoch_day}: {dr} km");
-            assert_eq!(g.mode, mode_flags(&truth));
+            assert_eq!(live_branches(&g.branches), live_branches(&truth.branches));
             assert_eq!(g.retrograde_factor, 1.0);
             assert_eq!(g.source, Some(0));
             assert_eq!(g.bstar, 0.0);
@@ -6344,8 +7301,8 @@ mod tests {
             ..FitOptions::default()
         };
         let g = guess(&[obs], &opts).expect("guess");
-        assert!(!g.mode.deep_space);
-        assert_eq!(g.mode, mode_flags(&g.sgp4));
+        assert!(!g.branches.deep_space);
+        assert_eq!(g.branches, g.sgp4.branches);
     }
 
     /// Unknowns of a truth propagator's element set
@@ -6687,10 +7644,13 @@ mod tests {
         assert_eq!(b.len(), 4);
         assert!(abs(b[3] - (-0.02 / opts.bstar_prior_width)) < 1e-12);
 
-        // Across the deep-space boundary from the held near-Earth flags
+        // Across the deep-space boundary from the held near-Earth branches:
+        // evaluated with them forced, but not on the held side
         let mut deep = x;
         deep[0] = rad_per_min(1.0);
-        assert!(whitened_residuals(&problem, &kept, &deep).is_none());
+        assert!(whitened_residuals(&problem, &kept, &deep).is_some());
+        assert!(!on_held_side(&problem, &deep));
+        assert!(on_held_side(&problem, &x));
     }
 
     /// Finite-difference steps follow equation 5 of the fit plan
@@ -6784,18 +7744,18 @@ mod tests {
         }
     }
 
-    /// Finite differences beside a held gate stay on the current side
+    /// Finite differences beside an edge cross it with the held branches forced
     ///
     /// With the truth just inside the 225-minute gate (in n) and the e = 0.5
-    /// half-day gate (in a_g), the column across the gate is the 3-point
-    /// one-sided difference, with no spike from the jump across the gate: it
-    /// matches the column a little further inside. Away from the gate, the
-    /// one-sided columns match the central one.
+    /// half-day gate (in a_g), the column whose difference points straddle the
+    /// gate is central and matches both one-sided columns, with no spike from
+    /// the jump across the gate. A point across the gate still evaluates, with
+    /// the held branches, but isn't on the held side.
     ///
     /// # Panics
-    /// * If a central difference crosses the gate, or a column disagrees
+    /// * If a column isn't central or disagrees, or the held side is wrong
     #[test]
-    fn test_one_sided_beside_gate() {
+    fn test_forced_differences_beside_gate() {
         let base = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
             mean_motion: 6.4,
@@ -6834,46 +7794,42 @@ mod tests {
         );
         half_gp.eccentricity = e_in + 2e-6;
 
-        // (truth, unknown, direction away from the gate)
-        let cases = [(deep_gp, 0, -1.0), (half_gp, 2, -1.0)];
-        for (gp, k, inward) in &cases {
+        // (truth, unknown, direction toward the gate)
+        let cases = [(deep_gp, 0, 1.0), (half_gp, 2, 1.0)];
+        for (gp, k, outward) in &cases {
             let t = init_sgp4(gp, None).expect("initializes");
             let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
             let mut opts = epoch_opts(TRUTH_DAY);
             opts.initial_guess = Some(gp.clone());
             let setup = lm_setup(&obs, &opts);
-            assert_eq!(setup.guess.mode, mode_flags(&t));
+            assert_eq!(
+                live_branches(&setup.guess.branches),
+                live_branches(&t.branches)
+            );
             let problem = setup_problem(&setup);
             let kept = all_kept(&setup);
             let (x, _) = truth_unknowns(&t);
+            assert!(on_held_side(&problem, &x));
             let h = difference_steps(&x, max_tau(&problem))[*k];
             let b = whitened_residuals(&problem, &kept, &x).expect("truth evaluates");
 
-            // Beside the gate: one-sided, away from it
-            let (near, direction) = difference_column(&problem, &kept, &x, &b, *k, h, None)
-                .expect("one side evaluates");
-            assert_eq!(direction, Difference::Backward, "column {k}");
-            assert!(
-                difference_column(&problem, &kept, &x, &b, *k, h, Some(Difference::Central))
-                    .is_none()
-            );
+            // The point a step across the gate evaluates with the held branches
+            let mut across = x;
+            across[*k] += outward * 2.0 * h;
+            assert!(!on_held_side(&problem, &across), "column {k}");
+            assert!(whitened_residuals(&problem, &kept, &across).is_some());
 
-            // Further inside, every form agrees, and with the column beside the gate
-            let mut x_in = x;
-            x_in[*k] += inward * 10.0 * h;
-            let b_in = whitened_residuals(&problem, &kept, &x_in).expect("evaluates");
-            let column = |d| {
-                difference_column(&problem, &kept, &x_in, &b_in, *k, h, Some(d))
-                    .expect("evaluates")
-                    .0
-            };
-            let central = column(Difference::Central);
+            // Central beside the gate, and every form agrees
+            let (central, direction) =
+                difference_column(&problem, &kept, &x, &b, *k, h, None).expect("evaluates");
+            assert_eq!(direction, Difference::Central, "column {k}");
             for d in [Difference::Forward, Difference::Backward] {
-                let diff = relative_difference(&column(d), &central);
+                let column = difference_column(&problem, &kept, &x, &b, *k, h, Some(d))
+                    .expect("evaluates")
+                    .0;
+                let diff = relative_difference(&column, &central);
                 assert!(diff < 1e-6, "column {k}, {d:?}: {diff:e}");
             }
-            let diff = relative_difference(&near, &central);
-            assert!(diff < 2e-4, "column {k} beside the gate: {diff:e}");
         }
     }
 
@@ -7009,7 +7965,11 @@ mod tests {
                 let label = std::format!("{name}, velocity {with_velocity}");
                 assert_eq!(run.status, LmStatus::Converged, "{label}");
                 assert!(run.iterations <= 12, "{label}: {} builds", run.iterations);
-                assert_eq!(g.mode, mode_flags(t), "{label}");
+                assert_eq!(
+                    live_branches(&g.branches),
+                    live_branches(&t.branches),
+                    "{label}"
+                );
                 let (x_true, f_r) = truth_unknowns(t);
                 assert_eq!(g.retrograde_factor, f_r);
                 for (k, (fit, want)) in run.x.iter().zip(&x_true).enumerate().take(BSTAR_INDEX) {
@@ -7122,16 +8082,17 @@ mod tests {
         }
     }
 
-    /// A fit is held to its starting flags, across every gate
+    /// A run holds its side of a stored-flag gate; the fit on both sides crosses it
     ///
     /// With the truth just inside the 225-minute gate (from either side), the
     /// whole-day resonance window, the half-day window in n and the half-day
-    /// e = 0.5 gate, a fit started just across the gate keeps the starting
-    /// flags and doesn't converge; started on the truth's side, it converges
-    /// to the truth.
+    /// e = 0.5 gate, a run started just across the gate keeps the starting
+    /// branches, slides to the gate and converges there with the gate active.
+    /// The fit on both sides then crosses and converges to the truth. Started
+    /// on the truth's side, a run converges to the truth.
     ///
     /// # Panics
-    /// * If a fit crosses a gate, converges across it, or fails on its own side
+    /// * If a run crosses a gate, or a fit ends away from the truth
     #[test]
     fn test_held_flags() {
         let base = GenPerturbElementSet {
@@ -7150,20 +8111,16 @@ mod tests {
             eccentricity: 0.01,
             ..base.clone()
         };
+        // e = 0.69, away from the half-day coefficient bands at 0.65 and 0.70
         let half = GenPerturbElementSet {
             mean_motion: 2.006,
-            eccentricity: 0.7,
+            eccentricity: 0.69,
             inclination: 63.4,
             argument_of_perigee: 270.0,
             ..base.clone()
         };
         let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
         let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
-        let with = |gp: &GenPerturbElementSet, set: fn(&mut GenPerturbElementSet, f64), v: f64| {
-            let mut out = gp.clone();
-            set(&mut out, v);
-            out
-        };
         let (deep, near) = gate(&base, n_set, |s| s.deep_space, 6.3, 6.5);
         let (w_in, w_out) = gate(&whole, n_set, |s| s.whole_day_resonance, 1.1, 1.3);
         let (h_out, h_in) = gate(&half, n_set, |s| s.half_day_resonance, 1.8, 2.0);
@@ -7173,28 +8130,28 @@ mod tests {
         let cases = [
             (
                 "225 min, deep truth",
-                with(&base, n_set, deep * (1.0 - 1e-6)),
-                with(&base, n_set, near * (1.0 + 1e-6)),
+                with_value(&base, n_set, deep * (1.0 - 1e-6)),
+                with_value(&base, n_set, near * (1.0 + 1e-6)),
             ),
             (
                 "225 min, near-Earth truth",
-                with(&base, n_set, near * (1.0 + 1e-6)),
-                with(&base, n_set, deep * (1.0 - 1e-6)),
+                with_value(&base, n_set, near * (1.0 + 1e-6)),
+                with_value(&base, n_set, deep * (1.0 - 1e-6)),
             ),
             (
                 "whole-day",
-                with(&whole, n_set, w_in * (1.0 - 1e-6)),
-                with(&whole, n_set, w_out * (1.0 + 1e-6)),
+                with_value(&whole, n_set, w_in * (1.0 - 1e-6)),
+                with_value(&whole, n_set, w_out * (1.0 + 1e-6)),
             ),
             (
                 "half-day n",
-                with(&half, n_set, h_in * (1.0 + 1e-6)),
-                with(&half, n_set, h_out * (1.0 - 1e-6)),
+                with_value(&half, n_set, h_in * (1.0 + 1e-6)),
+                with_value(&half, n_set, h_out * (1.0 - 1e-6)),
             ),
             (
                 "half-day e",
-                with(&half, e_set, e_in + 1e-6),
-                with(&half, e_set, e_out - 1e-6),
+                with_value(&half, e_set, e_in + 1e-6),
+                with_value(&half, e_set, e_out - 1e-6),
             ),
         ];
         for (name, truth_gp, start_gp) in &cases {
@@ -7204,23 +8161,429 @@ mod tests {
             opts.initial_guess = Some(start_gp.clone());
             let setup = lm_setup(&obs, &opts);
             assert_ne!(
-                setup.guess.mode,
-                mode_flags(&t),
+                live_branches(&setup.guess.branches),
+                live_branches(&t.branches),
                 "{name}: start across the gate"
             );
             let problem = setup_problem(&setup);
+            let kept = all_kept(&setup);
             let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
-            let run = levenberg_marquardt(&problem, &all_kept(&setup), &x0, &opts);
-            assert_ne!(run.status, LmStatus::Converged, "{name}");
-            let held = held_propagator(&problem, &run.x).expect("the last point evaluates");
-            assert_eq!(mode_flags(&held), setup.guess.mode, "{name}");
+
+            // One run holds its side and ends against the gate
+            let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
+            assert!(on_held_side(&problem, &run.x), "{name}");
+            assert_eq!(run.status, LmStatus::Converged, "{name}: held side");
+            assert!(!run.active.is_empty(), "{name}: against the gate");
+
+            // Both sides: the other side wins and reaches the truth
+            let fit = fit_sides(&problem, &kept, &x0, &opts);
+            assert_eq!(fit.run.status, LmStatus::Converged, "{name}: both sides");
+            assert_eq!(
+                live_branches(&fit.branches),
+                live_branches(&t.branches),
+                "{name}"
+            );
+            let rms = rms_against(&fit.run.x, &setup.guess, &t, &obs);
+            assert!(rms < 1e-6, "{name}: both sides, {rms:e} km");
 
             opts.initial_guess = Some(truth_gp.clone());
             let (run, g) = run_lm(&obs, &opts);
-            assert_eq!(g.mode, mode_flags(&t), "{name}");
+            assert_eq!(
+                live_branches(&g.branches),
+                live_branches(&t.branches),
+                "{name}"
+            );
             assert_eq!(run.status, LmStatus::Converged, "{name}: own side");
             assert!(rms_against(&run.x, &g, &t, &obs) < 1e-8, "{name}: own side");
         }
+    }
+
+    /// Element set with one element changed
+    ///
+    /// # Arguments
+    /// * `gp` - The element set
+    /// * `set` - Writes the element's value into an element set
+    /// * `v` - The value
+    ///
+    /// # Returns
+    /// * `gp` - A copy with the element set to `v`
+    fn with_value(
+        gp: &GenPerturbElementSet,
+        set: fn(&mut GenPerturbElementSet, f64),
+        v: f64,
+    ) -> GenPerturbElementSet {
+        let mut out = gp.clone();
+        set(&mut out, v);
+        out
+    }
+
+    /// The fit on both sides crosses each element-level edge
+    ///
+    /// Noise-free data from a truth just inside one side of the perigee
+    /// 220 km, e = 1e-4, 3-deg RAAN-rate and e = 0.70 half-day band edges, and
+    /// a start just across: the first run converges on its own side within
+    /// the trigger distance of the edge, and the fit on both sides reaches the
+    /// truth on its side.
+    ///
+    /// # Panics
+    /// * If a fit doesn't converge to the truth on its side
+    #[test]
+    fn test_element_edges_both_sides() {
+        let leo = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 15.5,
+            eccentricity: 0.01,
+            inclination: 51.6,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 0.0,
+            mean_anomaly: 0.0,
+            bstar: 1e-3,
+            classification: 'U',
+            ..Default::default()
+        };
+        let geo = GenPerturbElementSet {
+            mean_motion: 1.0027,
+            eccentricity: 3e-4,
+            inclination: 3.0,
+            right_ascension_of_ascending_node: 80.0,
+            bstar: 1e-4,
+            ..leo.clone()
+        };
+        let heo = GenPerturbElementSet {
+            mean_motion: 2.006,
+            eccentricity: 0.7,
+            inclination: 63.4,
+            argument_of_perigee: 270.0,
+            bstar: 1e-4,
+            ..leo.clone()
+        };
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
+        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination = v;
+        let c3 = GenPerturbElementSet {
+            eccentricity: 1e-4,
+            ..leo.clone()
+        };
+        // (name, base, element, branch flag, bracket, step [min], edge)
+        type Case = (
+            &'static str,
+            GenPerturbElementSet,
+            fn(&mut GenPerturbElementSet, f64),
+            fn(&Sgp4) -> bool,
+            (f64, f64),
+            f64,
+            Edge,
+        );
+        let cases: [Case; 4] = [
+            (
+                "perigee",
+                leo.clone(),
+                n_set,
+                |s| s.branches.simplified_drag,
+                (15.5, 16.3),
+                10.0,
+                Edge::SimplifiedDrag,
+            ),
+            (
+                "C3",
+                c3,
+                e_set,
+                |s| s.branches.c3_terms,
+                (0.5e-4, 2e-4),
+                10.0,
+                Edge::C3,
+            ),
+            (
+                "RAAN rate",
+                geo,
+                i_set,
+                |s| s.branches.raan_rate,
+                (2.9, 3.1),
+                30.0,
+                Edge::RaanRateLow,
+            ),
+            (
+                "half-day band",
+                heo,
+                e_set,
+                |s| s.branches.half_day_band >= 2,
+                (0.68, 0.71),
+                30.0,
+                Edge::HalfDayBand(1),
+            ),
+        ];
+        for (name, base, set, flag, (lo, hi), step, edge) in &cases {
+            let (v_lo, v_hi) = gate(base, *set, *flag, *lo, *hi);
+            for (truth_v, start_v) in [
+                (v_lo + (lo - v_lo) * 1e-9, v_hi + (hi - v_hi) * 1e-6),
+                (v_hi + (hi - v_hi) * 1e-9, v_lo + (lo - v_lo) * 1e-6),
+            ] {
+                let t = init_sgp4(&with_value(base, *set, truth_v), None).expect("initializes");
+                let obs = observe_every(
+                    &t,
+                    TRUTH_DAY,
+                    *step,
+                    (MINUTES_PER_DAY / step) as usize + 1,
+                    true,
+                );
+                let mut opts = epoch_opts(TRUTH_DAY);
+                opts.initial_guess = Some(with_value(base, *set, start_v));
+                opts.bstar_prior_center = Some(base.bstar);
+                let setup = lm_setup(&obs, &opts);
+                let problem = setup_problem(&setup);
+                let kept = all_kept(&setup);
+                let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+                let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
+                assert_eq!(run.status, LmStatus::Converged, "{name}: held side");
+                assert!(on_held_side(&problem, &run.x), "{name}");
+                let scan = nearby_edges(&problem, &kept, &run).expect("linearizes");
+                assert!(scan.edges.contains(edge), "{name}: {:?}", scan.edges);
+
+                let fit = fit_sides(&problem, &kept, &x0, &opts);
+                assert_eq!(fit.run.status, LmStatus::Converged, "{name}");
+                assert_eq!(
+                    live_branches(&fit.branches),
+                    live_branches(&t.branches),
+                    "{name}"
+                );
+                let rms = rms_against(&fit.run.x, &setup.guess, &t, &obs);
+                assert!(rms < 1e-6, "{name}: {rms:e} km");
+            }
+        }
+    }
+
+    /// Live branches clear the choices SGP4 doesn't read
+    ///
+    /// # Panics
+    /// * If a choice that doesn't change the model survives, or one that does
+    ///   is cleared
+    #[test]
+    fn test_live_branches() {
+        let all = Branches {
+            deep_space: false,
+            whole_day_resonance: false,
+            half_day_resonance: false,
+            simplified_drag: true,
+            c3_terms: true,
+            raan_rate: true,
+            half_day_band: 2,
+        };
+        let near = live_branches(&all);
+        assert!(near.simplified_drag && !near.c3_terms && !near.raan_rate);
+        assert_eq!(near.half_day_band, 0);
+        let full_drag = live_branches(&Branches {
+            simplified_drag: false,
+            ..all
+        });
+        assert!(full_drag.c3_terms);
+        let deep = live_branches(&Branches {
+            deep_space: true,
+            half_day_resonance: true,
+            ..all
+        });
+        assert!(!deep.simplified_drag && !deep.c3_terms && deep.raan_rate);
+        assert_eq!(deep.half_day_band, 2);
+    }
+
+    /// Edge functions change sign where SGP4 changes branch
+    ///
+    /// Each edge is found by bisection to adjacent doubles in one element; the
+    /// edge function is on opposite sides there, live on both, and the
+    /// elements' live branches differ.
+    ///
+    /// # Panics
+    /// * If an edge function's sign or liveness disagrees with SGP4
+    #[test]
+    fn test_edge_values() {
+        let leo = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 15.5,
+            eccentricity: 0.01,
+            inclination: 51.6,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 0.0,
+            mean_anomaly: 0.0,
+            bstar: 1e-4,
+            classification: 'U',
+            ..Default::default()
+        };
+        let geo = GenPerturbElementSet {
+            mean_motion: 1.0027,
+            eccentricity: 3e-4,
+            inclination: 3.0,
+            ..leo.clone()
+        };
+        let heo = GenPerturbElementSet {
+            mean_motion: 2.006,
+            eccentricity: 0.7,
+            inclination: 63.4,
+            argument_of_perigee: 270.0,
+            ..leo.clone()
+        };
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
+        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination = v;
+        let c3 = GenPerturbElementSet {
+            eccentricity: 1e-4,
+            ..leo.clone()
+        };
+        // (base, element, bracket, edge)
+        type Case = (
+            GenPerturbElementSet,
+            fn(&mut GenPerturbElementSet, f64),
+            f64,
+            f64,
+            Edge,
+        );
+        let cases: [Case; 13] = [
+            (
+                GenPerturbElementSet {
+                    eccentricity: 0.1,
+                    ..leo.clone()
+                },
+                n_set,
+                6.3,
+                6.5,
+                Edge::DeepSpace,
+            ),
+            (
+                GenPerturbElementSet {
+                    eccentricity: 0.01,
+                    ..leo.clone()
+                },
+                n_set,
+                0.7,
+                0.9,
+                Edge::WholeDayLow,
+            ),
+            (
+                GenPerturbElementSet {
+                    eccentricity: 0.01,
+                    ..leo.clone()
+                },
+                n_set,
+                1.1,
+                1.3,
+                Edge::WholeDayHigh,
+            ),
+            (heo.clone(), n_set, 1.8, 2.0, Edge::HalfDayLow),
+            (heo.clone(), n_set, 2.0, 2.2, Edge::HalfDayHigh),
+            (heo.clone(), e_set, 0.45, 0.55, Edge::HalfDayEccentricity),
+            (leo.clone(), n_set, 15.5, 16.3, Edge::SimplifiedDrag),
+            (c3, e_set, 0.5e-4, 2e-4, Edge::C3),
+            (geo.clone(), i_set, 2.9, 3.1, Edge::RaanRateLow),
+            (geo.clone(), i_set, 176.9, 177.1, Edge::RaanRateHigh),
+            (heo.clone(), e_set, 0.6, 0.68, Edge::HalfDayBand(0)),
+            (heo.clone(), e_set, 0.68, 0.71, Edge::HalfDayBand(1)),
+            (heo.clone(), e_set, 0.71, 0.72, Edge::HalfDayBand(2)),
+        ];
+        for (base, set, lo, hi, edge) in &cases {
+            let at = |v: f64| init_sgp4(&with_value(base, *set, v), None).expect("initializes");
+            let live = |v: f64| live_branches(&at(v).branches);
+            assert_ne!(live(*lo), live(*hi), "{edge:?}: the bracket spans the edge");
+            // Bisect SGP4's own branch change, then compare the edge function
+            let (mut l, mut h) = (*lo, *hi);
+            let b_lo = live(l);
+            for _ in 0..200 {
+                let m = 0.5 * (l + h);
+                if m == l || m == h {
+                    break;
+                }
+                if live(m) == b_lo { l = m } else { h = m }
+            }
+            let (sl, sh) = (at(l), at(h));
+            assert!(edge_live(&sl, *edge) && edge_live(&sh, *edge), "{edge:?}");
+            let (gl, gh) = (edge_value(&sl, *edge), edge_value(&sh, *edge));
+            assert!(gl * gh <= 0.0, "{edge:?}: {gl:e} and {gh:e} on one side");
+            let scale = abs(edge_value(&at(*lo), *edge)) + abs(edge_value(&at(*hi), *edge));
+            assert!(
+                abs(gl) + abs(gh) < 1e-12 * scale,
+                "{edge:?}: {gl:e}, {gh:e}"
+            );
+        }
+    }
+
+    /// The constrained step holds the edge targets and reduces to the damped step
+    ///
+    /// # Panics
+    /// * If the step misses a target, or differs from the damped step with
+    ///   no edges
+    #[test]
+    fn test_constrained_step() {
+        let t = truth(0);
+        let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
+        let setup = lm_setup(&obs, &epoch_opts(TRUTH_DAY));
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let mut x = unknowns(&setup.guess.elements, setup.guess.bstar);
+        x[0] *= 1.0 + 1e-6;
+        let b = whitened_residuals(&problem, &kept, &x).expect("evaluates");
+        let steps = difference_steps(&x, max_tau(&problem));
+        let mut a = jacobian(&problem, &kept, &x, &b, &steps).expect("evaluates");
+        let lin = linearize(&mut a, &b);
+        for mu in [0.0, 1e-3, 1.0] {
+            let (delta, model) = constrained_step(&lin, &[], mu).expect("finite");
+            assert_eq!(delta, damped_step(&lin.svd, &lin.c, mu));
+            assert!(model.is_finite());
+        }
+        let rows = [
+            EdgeRow {
+                gradient: [1.0, 0.5, -0.2, 0.0, 0.3, 0.0, 0.0],
+                value: 2e-3,
+                target: 1e-6,
+            },
+            EdgeRow {
+                gradient: [0.0, 1.0, 1.0, 0.2, 0.0, -0.4, 0.0],
+                value: -1e-3,
+                target: -1e-6,
+            },
+        ];
+        let (free, free_model) = constrained_step(&lin, &[], 1e-3).expect("finite");
+        for mu in [0.0, 1e-3, 1.0] {
+            let (delta, model) = constrained_step(&lin, &rows, mu).expect("finite");
+            for row in &rows {
+                let moved = row.value + dot_unknowns(&row.gradient, &delta);
+                assert!(
+                    abs(moved - row.target) < 1e-12,
+                    "{moved:e} vs {:e}",
+                    row.target
+                );
+            }
+            if mu == 1e-3 {
+                assert!(model >= free_model * (1.0 - 1e-12));
+                assert_ne!(delta, free);
+            }
+        }
+    }
+
+    /// The near-tie rule keeps the side fit first
+    ///
+    /// # Panics
+    /// * If a run within the tie margin replaces the best, or a better one doesn't
+    #[test]
+    fn test_replaces_best() {
+        let run = |cost: f64, status: LmStatus| LmRun {
+            x: [0.0; UNKNOWNS],
+            cost,
+            iterations: 1,
+            status,
+            active: Vec::new(),
+        };
+        // 107 rows: 100 degrees of freedom, variance factor 1.0 at J = 100
+        let best = run(100.0, LmStatus::Converged);
+        assert!(!replaces_best(&best, &run(99.5, LmStatus::Converged), 107));
+        assert!(!replaces_best(&best, &run(99.0, LmStatus::Converged), 107));
+        assert!(replaces_best(&best, &run(98.9, LmStatus::Converged), 107));
+        assert!(replaces_best(
+            &best,
+            &run(50.0, LmStatus::DampingLimit),
+            107
+        ));
+        assert!(!replaces_best(
+            &best,
+            &run(50.0, LmStatus::StartFailed),
+            107
+        ));
     }
 
     /// A starting point SGP4 can't evaluate ends the run at once
