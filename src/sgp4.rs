@@ -84,6 +84,42 @@ pub struct Sgp4 {
 
     /// Half day resonance parameters of Earth's gravity
     pub half_day_resonance_params: HalfDayResonanceParams,
+
+    /// Branch choices the propagator uses, set at initialization
+    pub(crate) branches: Branches,
+}
+
+/// SGP4 branch choices
+///
+/// Every branch SGP4 chooses from the element set at the epoch. [`init_sgp4`]
+/// derives them from the elements with [`element_branches`]; the GP fit holds
+/// them fixed while it differences next to an edge, through
+/// [`init_sgp4_with_branches`]. The Lyddane switch isn't here: SGP4 chooses it
+/// at each propagation, from the perturbed inclination.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Branches {
+    /// Deep space (period of 225 minutes or more)
+    pub deep_space: bool,
+
+    /// Whole day resonance (Brouwer n between 0.0034906585 and 0.0052359877 rad/min)
+    pub whole_day_resonance: bool,
+
+    /// Half day resonance (Brouwer n from 8.26e-3 to 9.24e-3 rad/min and e >= 0.5)
+    pub half_day_resonance: bool,
+
+    /// Simplified drag (perigee height below 220 km): the D2-D4 and C5 terms
+    /// and the delta omega and delta M corrections are dropped
+    pub simplified_drag: bool,
+
+    /// The C3 drag term and the delta omega and delta M corrections (e above 1e-4)
+    pub c3_terms: bool,
+
+    /// Lunisolar RAAN rate (inclination from 3 to 177 deg)
+    pub raan_rate: bool,
+
+    /// Half day resonance coefficient band: 0 for e <= 0.65, 1 for e below
+    /// 0.7, 2 for e below 0.715, 3 otherwise
+    pub half_day_band: u8,
 }
 
 /// Brouwer Mean Orbital Elements
@@ -611,6 +647,49 @@ const RPTIM: f64 = 4.375_269_088_011_3e-3;
 /// call. Element sets carry no useful accuracy anywhere near this span.
 const MAX_DELTA_T: f64 = 100.0 * 365.25 * 1440.0;
 
+/// Period at and above which SGP4 uses the deep-space model \[min\]
+///
+/// # References
+/// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
+pub(crate) const DEEP_SPACE_PERIOD: f64 = 225.0;
+
+/// Whole day resonance window of the Brouwer mean motion \[rad/min\]
+///
+/// Resonance applies strictly between the two values (Vallado criteria).
+///
+/// # References
+/// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
+pub(crate) const WHOLE_DAY_N: (f64, f64) = (0.0034906585, 0.0052359877);
+
+/// Half day resonance window of the Brouwer mean motion \[rad/min\]
+///
+/// Resonance applies from the first value to the second, both included, at
+/// an eccentricity of at least [`HALF_DAY_E`] (Vallado criteria).
+///
+/// # References
+/// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
+pub(crate) const HALF_DAY_N: (f64, f64) = (8.26e-3, 9.24e-3);
+
+/// Smallest eccentricity of half day resonance
+pub(crate) const HALF_DAY_E: f64 = 0.5;
+
+/// Eccentricities where the half day resonance coefficients change polynomial
+///
+/// The first band ends at and includes 0.65; the others end below 0.7 and
+/// below 0.715.
+pub(crate) const HALF_DAY_BAND_E: [f64; 3] = [0.65, 0.7, 0.715];
+
+/// Perigee height below which SGP4 uses simplified drag \[km\]
+pub(crate) const SIMPLIFIED_DRAG_HP: f64 = 220.0;
+
+/// Eccentricity above which SGP4 keeps the C3 drag term and the delta omega
+/// and delta M corrections
+pub(crate) const C3_E: f64 = 1.0e-4;
+
+/// Distance from 0 and 180 deg inclination within which the lunisolar RAAN
+/// rate is dropped \[deg\]
+pub(crate) const RAAN_RATE_I: f64 = 3.0;
+
 // ---------
 // Functions
 // ---------
@@ -665,6 +744,88 @@ const MAX_DELTA_T: f64 = 100.0 * 365.25 * 1440.0;
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
 pub fn init_sgp4(gp: &GenPerturbElementSet, wgs: Option<&Wgs>) -> Result<Sgp4, Sgp4Error> {
+    initialize(gp, wgs, None)
+}
+
+/// Initialize SGP4 with given branch choices
+///
+/// As [`init_sgp4`], but every branch in `branches` is used as given instead
+/// of being derived from the elements. With the elements' own branches, from
+/// [`element_branches`], the result is identical to [`init_sgp4`]. The GP fit
+/// uses it to evaluate its held branches at points a finite-difference step
+/// across an edge.
+///
+/// # Arguments
+/// * `gp` - The General Perturbation (GP) Element Set
+/// * `wgs` - The WGS model; `None` uses WGS-72
+/// * `branches` - The branch choices
+///
+/// # Returns
+/// * `sgp4` - The SGP4 propagator
+///
+/// # Errors
+/// * The errors of [`init_sgp4`]
+pub(crate) fn init_sgp4_with_branches(
+    gp: &GenPerturbElementSet,
+    wgs: Option<&Wgs>,
+    branches: &Branches,
+) -> Result<Sgp4, Sgp4Error> {
+    initialize(gp, wgs, Some(branches))
+}
+
+/// Branch choices of an element set
+///
+/// The tests SGP4 applies at the epoch, from the Brouwer mean elements and
+/// the perigee height.
+///
+/// # Arguments
+/// * `brouwer0` - The Brouwer mean elements at epoch
+/// * `hp` - The perigee height \[km\]
+///
+/// # Returns
+/// * `branches` - The branch choices
+pub(crate) fn element_branches(brouwer0: &BrouwerMeanElements, hp: f64) -> Branches {
+    let (n0, e0, i0) = (brouwer0.n, brouwer0.e, brouwer0.i);
+    let [band1, band2, band3] = HALF_DAY_BAND_E;
+    let half_day_band = if e0 <= band1 {
+        0
+    } else if e0 < band2 {
+        1
+    } else if e0 < band3 {
+        2
+    } else {
+        3
+    };
+    Branches {
+        deep_space: brouwer0.period >= DEEP_SPACE_PERIOD,
+        whole_day_resonance: (n0 > WHOLE_DAY_N.0) && (n0 < WHOLE_DAY_N.1),
+        half_day_resonance: (HALF_DAY_N.0..=HALF_DAY_N.1).contains(&n0) && (e0 >= HALF_DAY_E),
+        simplified_drag: hp < SIMPLIFIED_DRAG_HP,
+        c3_terms: e0 > C3_E,
+        raan_rate: i0 >= deg2rad(RAAN_RATE_I) && i0 <= PI - deg2rad(RAAN_RATE_I),
+        half_day_band,
+    }
+}
+
+/// Initialize SGP4, deriving or taking the branch choices
+///
+/// The body of [`init_sgp4`] and [`init_sgp4_with_branches`].
+///
+/// # Arguments
+/// * `gp` - The General Perturbation (GP) Element Set
+/// * `wgs` - The WGS model; `None` uses WGS-72
+/// * `forced` - Branch choices to use; `None` derives them from the elements
+///
+/// # Returns
+/// * `sgp4` - The SGP4 propagator
+///
+/// # Errors
+/// * The errors of [`init_sgp4`]
+fn initialize(
+    gp: &GenPerturbElementSet,
+    wgs: Option<&Wgs>,
+    forced: Option<&Branches>,
+) -> Result<Sgp4, Sgp4Error> {
     // Use WGS72 or custom WGS models if provided
     let wgs_sgp4 = if let Some(wgs_passed) = wgs {
         *wgs_passed
@@ -711,28 +872,31 @@ pub fn init_sgp4(gp: &GenPerturbElementSet, wgs: Option<&Wgs>) -> Result<Sgp4, S
         period: period0,
     };
 
+    // Branch choices, from the elements unless given
+    let branches = match forced {
+        Some(b) => *b,
+        None => element_branches(&brouwer0, perigee_height(&wgs_sgp4, &brouwer0)),
+    };
+
     // Initialize atmospheric drag parameters
-    let atm_params = init_atm_effects(&wgs_sgp4, gp, &brouwer0);
+    let atm_params = init_atm_effects(&wgs_sgp4, gp, &brouwer0, &branches);
 
     // Initialize Earth zonal harmonics parameters
     let zonal_params = init_zonal_effects(&wgs_sgp4, &brouwer0);
 
     // Check for deep space satellite
-    let mut deep_space = false;
-    if period0 >= 225. {
-        deep_space = true;
-    }
+    let deep_space = branches.deep_space;
 
     // Lunar and solar gravity effects
     let (lunar_params, solar_params) =
-        init_lunar_solar_effects(deep_space, jd0, jdfrac0, &brouwer0);
+        init_lunar_solar_effects(deep_space, jd0, jdfrac0, &brouwer0, branches.raan_rate);
 
     // Earth gravity resonance effects (use Vallado criteria instead of Hoots)
     let mut whole_day_resonance = false;
     let mut half_day_resonance = false;
     let mut whole_day_resonance_params = WholeDayResonanceParams::default();
     let mut half_day_resonance_params = HalfDayResonanceParams::default();
-    if (n0 > 0.0034906585) && (n0 < 0.0052359877) {
+    if branches.whole_day_resonance {
         whole_day_resonance = true;
         whole_day_resonance_params = init_earth_gravity_resonance_wholeday(
             jd0,
@@ -743,12 +907,13 @@ pub fn init_sgp4(gp: &GenPerturbElementSet, wgs: Option<&Wgs>) -> Result<Sgp4, S
             &solar_params,
         );
     }
-    if (8.26e-3..=9.24e-3).contains(&n0) && (e0 >= 0.5) {
+    if branches.half_day_resonance {
         half_day_resonance = true;
         half_day_resonance_params = init_earth_gravity_resonance_halfday(
             jd0,
             jdfrac0,
             &brouwer0,
+            branches.half_day_band,
             &zonal_params,
             &lunar_params,
             &solar_params,
@@ -771,6 +936,7 @@ pub fn init_sgp4(gp: &GenPerturbElementSet, wgs: Option<&Wgs>) -> Result<Sgp4, S
         whole_day_resonance_params,
         half_day_resonance,
         half_day_resonance_params,
+        branches,
     };
 
     // Propagate to epoch so initialization failures surface through the same checks as propagation
@@ -788,6 +954,7 @@ pub fn init_sgp4(gp: &GenPerturbElementSet, wgs: Option<&Wgs>) -> Result<Sgp4, S
 /// * `wgs` - The WGS model
 /// * `gp` - The General Perturbation (GP) Element Set
 /// * `brouwer0` - The Brouwer mean elements at epoch
+/// * `branches` - The branch choices, for the C3 term
 ///
 /// # Returns
 /// * `AtmDragParams` - The atmospheric drag parameters
@@ -800,14 +967,14 @@ fn init_atm_effects(
     wgs: &Wgs,
     gp: &GenPerturbElementSet,
     brouwer0: &BrouwerMeanElements,
+    branches: &Branches,
 ) -> AtmDragParams {
     // Define initial constants
     let a30 = -wgs.j3; // [Earth Radii^3]
     let q0 = (120. + wgs.r_earth_eq) / wgs.r_earth_eq; // [Earth radii]
 
     // Determine parameter s based on perigee height
-    let rp = brouwer0.a * (1. - brouwer0.e); // Radius of perigee [Earth Radii]
-    let hp = (rp - 1.) * wgs.r_earth_eq; // Perigee height [km]
+    let hp = perigee_height(wgs, brouwer0); // [km]
 
     let s: f64 = if hp >= 156. {
         (78. + wgs.r_earth_eq) / wgs.r_earth_eq
@@ -833,7 +1000,7 @@ fn init_atm_effects(
 
     let c1 = gp.bstar * c2;
     // Vallado drop C3 when eccentricity is too small (avoids /e blow-up)
-    let c3 = if brouwer0.e > 1.0e-4 {
+    let c3 = if branches.c3_terms {
         (powf(q0 - s, 4.) * powf(zeta, 5.) * a30 * brouwer0.n * sin(brouwer0.i))
             / (wgs.k2 * brouwer0.e)
     } else {
@@ -887,6 +1054,19 @@ fn init_atm_effects(
         d3,
         d4,
     }
+}
+
+/// Perigee height of the Brouwer mean orbit
+///
+/// # Arguments
+/// * `wgs` - The WGS model
+/// * `brouwer0` - The Brouwer mean elements at epoch
+///
+/// # Returns
+/// * `hp` - The perigee height \[km\]
+fn perigee_height(wgs: &Wgs, brouwer0: &BrouwerMeanElements) -> f64 {
+    let rp = brouwer0.a * (1. - brouwer0.e); // Radius of perigee [Earth Radii]
+    (rp - 1.) * wgs.r_earth_eq
 }
 
 /// Initialize the Earth zonal harmonics effects
@@ -952,6 +1132,7 @@ fn init_zonal_effects(wgs: &Wgs, brouwer0: &BrouwerMeanElements) -> EarthZonalPa
 /// * `jd0` - The Julian date at epoch \[days\]
 /// * `jdfrac0` - The fractional Julian date at epoch \[days\]
 /// * `brouwer0` - The Brouwer mean elements at epoch
+/// * `raan_rate` - Whether the secular RAAN rate is kept (inclination from 3 to 177 deg)
 ///
 /// # Returns
 /// * `(ThirdBodyParams, ThirdBodyParams)` - The Lunar and Solar third body parameters
@@ -965,6 +1146,7 @@ fn init_lunar_solar_effects(
     jd0: f64,
     jdfrac0: f64,
     brouwer0: &BrouwerMeanElements,
+    raan_rate: bool,
 ) -> (ThirdBodyParams, ThirdBodyParams) {
     // Check if the satellite is not in deep space
     if !deep_space {
@@ -1079,6 +1261,7 @@ fn init_lunar_solar_effects(
             ..Default::default()
         },
         brouwer0,
+        raan_rate,
     );
 
     // Calculate the Solar secular rates
@@ -1096,6 +1279,7 @@ fn init_lunar_solar_effects(
             ..Default::default()
         },
         brouwer0,
+        raan_rate,
     );
 
     (lunar_params, solar_params)
@@ -1112,6 +1296,7 @@ fn init_lunar_solar_effects(
 /// # Arguments
 /// * `body` - Third-body geometry at the satellite epoch
 /// * `brouwer0` - Satellite Brouwer mean elements at epoch
+/// * `raan_rate` - Whether the secular RAAN rate is kept (inclination from 3 to 177 deg)
 ///
 /// # Returns
 /// * `ThirdBodyParams` - Secular rates and frozen geometric coefficients (`x*`, `z*`)
@@ -1123,6 +1308,7 @@ fn init_lunar_solar_effects(
 fn calc_lunar_solar_secular_rates(
     body: &ThirdBodyParams,
     brouwer0: &BrouwerMeanElements,
+    raan_rate: bool,
 ) -> ThirdBodyParams {
     // Precompute common quantities
     let cos_raan_diff = cos(brouwer0.raan - body.raan);
@@ -1180,15 +1366,14 @@ fn calc_lunar_solar_secular_rates(
     let m_x_dot = (-body.c * body.n / brouwer0.n) * (z1 + z3 - 14. - 6. * powi(brouwer0.e, 2));
 
     // Neglect the RAAN rate within 3 deg of 0 or 180 deg inclination to avoid dividing by sin(i) (Vallado sgp4fix for 180 deg incl)
-    let raan_rate_valid = brouwer0.i >= deg2rad(3.) && brouwer0.i <= PI - deg2rad(3.);
 
     let mut raan_x_dot = 0.;
-    if raan_rate_valid {
+    if raan_rate {
         raan_x_dot = body.c * body.n / (2. * brouwer0.n * brouwer0.beta * sin_i0) * (z21 + z23);
     }
 
     let mut omega_x_dot = body.c * body.n * brouwer0.beta / brouwer0.n * (z31 + z33 - 6.);
-    if raan_rate_valid {
+    if raan_rate {
         omega_x_dot -= raan_x_dot * cos_i0;
     }
 
@@ -1233,6 +1418,7 @@ fn calc_lunar_solar_secular_rates(
 /// * `jd0` - The Julian date at epoch \[days\]
 /// * `jdfrac0` - The fractional Julian date at epoch \[days\]
 /// * `brouwer0` - The Brouwer mean elements at epoch
+/// * `band` - The coefficient band, from [`Branches::half_day_band`]
 /// * `zonal_params` - The Earth zonal harmonics parameters
 /// * `lunar_params` - The Lunar third body parameters
 /// * `solar_params` - The Solar third body parameters
@@ -1248,6 +1434,7 @@ fn init_earth_gravity_resonance_halfday(
     jd0: f64,
     jdfrac0: f64,
     brouwer0: &BrouwerMeanElements,
+    band: u8,
     zonal_params: &EarthZonalParams,
     lunar_params: &ThirdBodyParams,
     solar_params: &ThirdBodyParams,
@@ -1298,7 +1485,7 @@ fn init_earth_gravity_resonance_halfday(
     let g521: f64;
     let g532: f64;
     let g533: f64;
-    if brouwer0.e <= 0.65 {
+    if band == 0 {
         g211 = 3.616 - 13.247 * brouwer0.e + 16.29 * powi(brouwer0.e, 2);
         g310 = -19.302 + 117.39 * brouwer0.e - 228.419 * powi(brouwer0.e, 2)
             + 156.591 * powi(brouwer0.e, 3);
@@ -1321,14 +1508,14 @@ fn init_earth_gravity_resonance_halfday(
             + 3651.957 * powi(brouwer0.e, 3);
         g422 = -3581.69 + 16178.11 * brouwer0.e - 24462.77 * powi(brouwer0.e, 2)
             + 12422.52 * powi(brouwer0.e, 3);
-        if brouwer0.e < 0.715 {
+        if band < 3 {
             g520 = 1464.74 - 4664.75 * brouwer0.e + 3763.64 * powi(brouwer0.e, 2);
         } else {
             g520 = -5149.66 + 29936.92 * brouwer0.e - 54087.36 * powi(brouwer0.e, 2)
                 + 31324.56 * powi(brouwer0.e, 3);
         }
     }
-    if brouwer0.e < 0.7 {
+    if band < 2 {
         g521 = -822.71072 + 4568.6173 * brouwer0.e - 8491.4146 * powi(brouwer0.e, 2)
             + 5337.524 * powi(brouwer0.e, 3);
         g532 = -853.666 + 4690.25 * brouwer0.e - 8624.77 * powi(brouwer0.e, 2)
@@ -1638,7 +1825,7 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     // Neglect delta_omega and delta_m if deep space or perigee height is less than 220 km, or e <= 1e-4
     let delta_omega: f64;
     let delta_m: f64;
-    if sgp4.deep_space || sgp4.atm_params.hp < 220. || sgp4.brouwer0.e <= 1.0e-4 {
+    if sgp4.deep_space || sgp4.branches.simplified_drag || !sgp4.branches.c3_terms {
         delta_omega = 0.;
         delta_m = 0.;
     } else {
@@ -1750,7 +1937,7 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
 
     // Account for remaining atmospheric drag effects
     let a: f64;
-    let il_atm: f64 = if sgp4.deep_space || sgp4.atm_params.hp < 220. {
+    let il_atm: f64 = if sgp4.deep_space || sgp4.branches.simplified_drag {
         e += -sgp4.gp.bstar * (sgp4.atm_params.c4 * delta_t);
         let a_1 = 1. - sgp4.atm_params.c1 * delta_t; // Drop quadratic term, different from Hoots et al 2004
         a = powf(sgp4.wgs.ke / n, 2. / 3.) * powi(a_1, 2);
@@ -2638,6 +2825,66 @@ mod tests {
                 assert_state_near(key, &case.name, row.t_mins, &state_datetime, &row);
             }
         }
+    }
+
+    /// Given the elements' own branches, the forced initialization is identical
+    ///
+    /// Every Vallado case is initialized both ways and propagated to each of
+    /// its ephemeris times; the states must agree bit for bit. Forcing a
+    /// different branch must change the state.
+    ///
+    /// # Panics
+    /// * If a stored branch differs from the derived one, or the states differ
+    #[test]
+    fn test_forced_branches_match() {
+        let content = std::fs::read_to_string("test/vallado_cases.toml")
+            .expect("could not read test/vallado_cases.toml");
+        let cases: ValladoCases =
+            from_str(&content).expect("could not parse test/vallado_cases.toml");
+        let mut seen = Vec::new();
+        for (key, case) in &cases.test {
+            if case.exception {
+                continue;
+            }
+            let sgp4 = &from_tle_string(&case.tle).expect("Vallado TLE should parse")[0];
+            let own = element_branches(&sgp4.brouwer0, sgp4.atm_params.hp);
+            assert_eq!(sgp4.branches, own, "case {key}");
+            seen.push(own);
+            let forced = init_sgp4_with_branches(&sgp4.gp, Some(&sgp4.wgs), &own)
+                .expect("the elements' own branches initialize");
+            for row in parse_vallado_ephem(&case.ephem, sgp4.gp.epoch_datetime) {
+                let (a, b) = (
+                    sgp4_prop_delta(sgp4, row.t_mins),
+                    sgp4_prop_delta(&forced, row.t_mins),
+                );
+                let (a, b) = (a.expect("propagates"), b.expect("propagates"));
+                assert_eq!(a.position, b.position, "case {key} at {}", row.t_mins);
+                assert_eq!(a.velocity, b.velocity, "case {key} at {}", row.t_mins);
+            }
+        }
+        // The cases cover both values of every branch but the half-day band
+        assert!(seen.iter().any(|b| b.deep_space) && seen.iter().any(|b| !b.deep_space));
+        assert!(seen.iter().any(|b| b.whole_day_resonance));
+        assert!(seen.iter().any(|b| b.half_day_resonance));
+        assert!(seen.iter().any(|b| !b.deep_space && b.simplified_drag));
+        assert!(
+            seen.iter()
+                .any(|b| !b.deep_space && !b.simplified_drag && !b.c3_terms)
+        );
+        assert!(seen.iter().any(|b| b.deep_space && !b.raan_rate));
+
+        // A forced branch changes the result
+        let sgp4 = iss_sgp4();
+        let mut other = sgp4.branches;
+        other.simplified_drag = !other.simplified_drag;
+        let forced =
+            init_sgp4_with_branches(&sgp4.gp, Some(&sgp4.wgs), &other).expect("initializes");
+        assert_eq!(forced.branches, other);
+        let (a, b) = (
+            sgp4_prop_delta(&sgp4, 1440.0).expect("propagates"),
+            sgp4_prop_delta(&forced, 1440.0).expect("propagates"),
+        );
+        assert_ne!(a.position, b.position);
     }
 
     /// Parse compact, split, and missing Vallado calendar stamps
