@@ -2830,8 +2830,10 @@ mod tests {
     /// Given the elements' own branches, the forced initialization is identical
     ///
     /// Every Vallado case is initialized both ways and propagated to each of
-    /// its ephemeris times; the states must agree bit for bit. Forcing a
-    /// different branch must change the state.
+    /// its ephemeris times; the states must agree bit for bit, and so must
+    /// synthetic half day resonance sets in each of the four coefficient
+    /// bands, which the Vallado cases don't cover. Forcing a different branch
+    /// must change the state.
     ///
     /// # Panics
     /// * If a stored branch differs from the derived one, or the states differ
@@ -2862,7 +2864,7 @@ mod tests {
                 assert_eq!(a.velocity, b.velocity, "case {key} at {}", row.t_mins);
             }
         }
-        // The cases cover both values of every branch but the half-day band
+        // The cases cover both values of every branch but the half day band
         assert!(seen.iter().any(|b| b.deep_space) && seen.iter().any(|b| !b.deep_space));
         assert!(seen.iter().any(|b| b.whole_day_resonance));
         assert!(seen.iter().any(|b| b.half_day_resonance));
@@ -2872,6 +2874,34 @@ mod tests {
                 .any(|b| !b.deep_space && !b.simplified_drag && !b.c3_terms)
         );
         assert!(seen.iter().any(|b| b.deep_space && !b.raan_rate));
+
+        // The half day bands: the Vallado cases don't cover them
+        let mut heo = iss_sgp4().gp;
+        heo.mean_motion = 2.006;
+        heo.inclination = 63.4;
+        heo.argument_of_perigee = 270.0;
+        for (band, e) in [0.6, 0.68, 0.71, 0.72].into_iter().enumerate() {
+            heo.eccentricity = e;
+            let natural = init_sgp4(&heo, None).expect("initializes");
+            assert!(natural.half_day_resonance);
+            assert_eq!(usize::from(natural.branches.half_day_band), band);
+            let forced =
+                init_sgp4_with_branches(&heo, None, &natural.branches).expect("initializes");
+            let mut other = natural.branches;
+            other.half_day_band = (other.half_day_band + 1) % 4;
+            let moved = init_sgp4_with_branches(&heo, None, &other).expect("initializes");
+            for t in [0.0, 1440.0, 14400.0] {
+                let (a, b, c) = (
+                    sgp4_prop_delta(&natural, t).expect("propagates"),
+                    sgp4_prop_delta(&forced, t).expect("propagates"),
+                    sgp4_prop_delta(&moved, t).expect("propagates"),
+                );
+                assert_eq!(a.position, b.position, "band {band} at {t}");
+                if t > 0.0 {
+                    assert_ne!(a.position, c.position, "band {band} at {t}");
+                }
+            }
+        }
 
         // A forced branch changes the result
         let sgp4 = iss_sgp4();
