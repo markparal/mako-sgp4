@@ -20,8 +20,9 @@
 //! Gibbs/Herrick-Gibbs triples of positions), the Levenberg-Marquardt
 //! solve, which holds the branch choices SGP4 makes from the elements, slides
 //! along an edge between branches it reaches, and fits both sides of the
-//! edges near its result, and the finish: the covariance, the output element
-//! set and the residuals.
+//! edges near its result, the outlier rejection (a pre-screen of gross
+//! errors before the first fit, then passes that reject and refit), and the
+//! finish: the covariance, the output element set and the residuals.
 
 // ------------------
 // External Libraries
@@ -397,7 +398,7 @@ pub(crate) struct Candidate {
     pub source: usize,
 
     /// Input indices of every observation the candidate used
-    // Read by the tests now; the outlier pre-screen (step 8) will use it
+    // Read only by the tests
     #[cfg_attr(not(test), allow(dead_code))]
     pub used: Vec<usize>,
 
@@ -408,7 +409,7 @@ pub(crate) struct Candidate {
 /// Starting point of the Levenberg-Marquardt fit
 ///
 /// The result of algorithm steps 2 and 3 of the fit plan, except the
-/// pre-screen of step 2.7: the starting elements, B*0, the held branches, and the
+/// pre-screen of step 2.7 ([`pre_screen`]): the starting elements, B*0, the held branches, and the
 /// noise model fixed for the fit.
 #[derive(Clone)]
 pub(crate) struct StartingGuess {
@@ -426,7 +427,7 @@ pub(crate) struct StartingGuess {
     pub branches: Branches,
 
     /// Reference mean motion n0 of the noise model \[rad/min\]
-    // Read by the tests now; the outlier passes (step 8) will use it
+    // Read only by the tests
     #[cfg_attr(not(test), allow(dead_code))]
     pub n0: f64,
 
@@ -438,15 +439,13 @@ pub(crate) struct StartingGuess {
 
     /// Input index of the winning candidate's source; `None` with an
     /// initial GP set
-    // Read by the tests now; the outlier pre-screen (step 8) will use it
+    // Read only by the tests
     #[cfg_attr(not(test), allow(dead_code))]
     pub source: Option<usize>,
 
     /// Normalized residual rho_j of every observation against the winning
     /// candidate, in input order; `None` with an initial GP set, which is
     /// not scored
-    // Read by the tests now; the outlier pre-screen (step 8) will use it
-    #[cfg_attr(not(test), allow(dead_code))]
     pub scores: Option<Vec<f64>>,
 }
 
@@ -628,6 +627,22 @@ pub(crate) struct SideFit {
     pub branches: Branches,
 
     /// Jacobian builds summed over the first run and every run across an edge
+    pub iterations: usize,
+}
+
+/// Result of the outlier passes
+///
+/// The chosen fit, the observations it leaves out, and the Jacobian builds
+/// of every fit, the first included.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OutlierFit {
+    /// The chosen fit
+    pub fit: SideFit,
+
+    /// Input indices of the rejected observations, ascending
+    pub rejected: Vec<usize>,
+
+    /// Jacobian builds summed over the first fit and every refit
     pub iterations: usize,
 }
 
@@ -1104,6 +1119,30 @@ const DEFAULT_TOLERANCE: f64 = 1e-3;
 /// Below about 3 the test starts rejecting good observations.
 const MIN_OUTLIER_CUTOFF: f64 = 3.0;
 
+/// Cutoff of the gross-outlier pre-screen, c_gross
+///
+/// Algorithm step 2.7 of the fit plan: an observation whose normalized
+/// residual against the starting candidate is above this multiple of
+/// max(median, 1) is left out of the first Levenberg-Marquardt run.
+const GROSS_OUTLIER_FACTOR: f64 = 100.0;
+
+/// Most outlier passes of a fit
+///
+/// Algorithm step 6.6 of the fit plan: a rejected set still changing after
+/// this many refits is oscillating.
+const MAX_OUTLIER_PASSES: usize = 10;
+
+/// Position residual at or below which an observation is never rejected \[km\]
+///
+/// 1 mm, so roundoff in a noise-free fit is never flagged.
+const OUTLIER_POSITION_FLOOR: f64 = 1e-6;
+
+/// Velocity residual at or below which a state is never rejected \[km/s\]
+///
+/// 1 um/s. A state whose velocity is above it can be rejected with a good
+/// position.
+const OUTLIER_VELOCITY_FLOOR: f64 = 1e-9;
+
 /// Relative tolerance on the asymmetry of a noise covariance
 ///
 /// Entry (i, j) may differ from (j, i) by this times d_i*d_j, where d_i is
@@ -1287,13 +1326,16 @@ const BSTAR_STEP_SCALE: f64 = 1e-3;
 /// rank test (implementation step 7).
 const RANK_TOLERANCE: f64 = 1e-4;
 
-/// Floor of the step test, s^2_floor
+/// Variance floor of the fit, s^2_floor
 ///
-/// The squared whitened change a noise-free fit can still resolve, about
-/// (1 micrometer / sigma_model)^2. Noise-free fits drive the cost to
-/// roundoff, which would make a test relative to the cost unreachable; in
-/// the LM convergence tests they end with costs of 1e-19 to 2e-18 and all
-/// stop by the step test.
+/// The squared whitened residual per row that roundoff can leave, about
+/// (1 micrometer / sigma_model)^2. The step test's floor is this times the
+/// number of rows ([`step_threshold`]): noise-free fits drive the cost to
+/// SGP4's roundoff, which is smooth in time, so the step it leaves grows with
+/// the rows, about 0.7 times the cost (5e-18 for 2 days of ISS states every
+/// 10 minutes, 6e-17 for 5 days, about 1.5e-20 per row). It also floors the
+/// variance factor that scales the covariance, and is the tie margin of a
+/// single state.
 const CONVERGENCE_FLOOR: f64 = 1e-18;
 
 /// Every edge of the branches SGP4 chooses from the elements
@@ -1406,7 +1448,15 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// noise. The fit runs in equinoctial elements plus B*, starts from
 /// `opts.initial_guess` or from the data, holds the SGP4 branches its start
 /// chooses, and also fits the other side of any branch edge its result is
-/// against or near, keeping the better side. The epoch is
+/// against or near, keeping the better side. Unless `opts.outlier_cutoff` is
+/// `None`, observations far beyond the starting orbit are set aside before
+/// the first fit, and after it converges, observations whose normalized
+/// residual is above the cutoff times the median (or 1, if larger) are
+/// rejected and the rest refit, until the rejected set settles; at most
+/// `opts.max_rejected_fraction` of the observations are rejected, and the
+/// rest must still hold a full state or 3 distinct position times. Rejected
+/// observations keep their residuals but leave the cost, the RMS values and
+/// the degrees of freedom. The epoch is
 /// `opts.epoch` or the latest observation time, rounded to the TLE epoch
 /// resolution (1e-8 day), so the result can be written as a TLE or OMM
 /// without moving the orbit.
@@ -1432,9 +1482,12 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// * [`FitError::TooFewObservations`] - If there is no full state and fewer
 ///   than 3 distinct position times
 /// * [`FitError::Sgp4`] - If SGP4 rejects the initial GP set, can't propagate
-///   it to the epoch, or rejects the fitted elements
+///   it to the epoch, rejects the fitted elements, or can't propagate them to
+///   an observation time, rejected observations included, since every
+///   observation gets a residual
 /// * [`FitError::StartingGuessFailed`] - If no starting guess can be built,
-///   or SGP4 can't evaluate the starting guess at every observation
+///   or SGP4 can't evaluate the starting guess at every observation the
+///   first fit keeps
 /// * [`FitError::Underdetermined`] - If the observations don't determine
 ///   every unknown at the solution
 /// * [`FitError::NotConverged`] - If the fit stopped at the iteration cap or
@@ -1504,16 +1557,29 @@ pub fn fit_gp(observations: &[FitObservation], opts: &FitOptions) -> Result<FitR
         .ok_or(FitError::InvalidOptions { field: "epoch" })?;
     let guess = starting_guess(&checked, &epoch, opts)?;
     let problem = lm_problem(&checked, &guess, opts);
-    let kept: Vec<usize> = (0..checked.len()).collect();
+    let set_aside = pre_screen(&checked, &guess, opts);
+    let kept = kept_indices(checked.len(), &set_aside);
     let x0 = unknowns(&guess.elements, guess.bstar);
     let fit = fit_sides(&problem, &kept, &x0, opts);
     if fit.run.status == LmStatus::StartFailed {
         return Err(FitError::StartingGuessFailed);
     }
-    let held = held_to(&problem, fit.branches);
-    let mut result = finish(&held, &kept, &fit.run.x, opts)?;
-    result.iterations = fit.iterations;
-    if fit.run.status == LmStatus::Converged {
+    let outcome = match opts.outlier_cutoff {
+        Some(cutoff) if fit.run.status == LmStatus::Converged => {
+            reject_outliers(&problem, fit, set_aside, cutoff, MAX_OUTLIER_PASSES, opts)
+        }
+        _ => OutlierFit {
+            iterations: fit.iterations,
+            fit,
+            rejected: set_aside,
+        },
+    };
+    let held = held_to(&problem, outcome.fit.branches);
+    let kept = kept_indices(checked.len(), &outcome.rejected);
+    let mut result = finish(&held, &kept, &outcome.fit.run.x, opts)?;
+    result.rejected = outcome.rejected;
+    result.iterations = outcome.iterations;
+    if outcome.fit.run.status == LmStatus::Converged {
         Ok(result)
     } else {
         Err(FitError::NotConverged(Box::new(result)))
@@ -1705,27 +1771,44 @@ pub(crate) fn validate_observation(
 /// * [`FitError::TooFewObservations`] - If there is no full state and fewer
 ///   than 3 distinct position times
 pub(crate) fn check_observation_count(observations: &[CheckedObservation]) -> Result<(), FitError> {
-    let mut distinct = [(0.0, 0.0); 3];
-    let mut count = 0;
-    for obs in observations {
-        match obs.measurement {
-            CheckedMeasurement::State { .. } => return Ok(()),
-            CheckedMeasurement::Position { .. } => {
-                let seen = distinct[..count]
-                    .iter()
-                    .any(|t| minutes_since_epoch(*t, obs.time) == 0.0);
-                if !seen && count < 3 {
-                    distinct[count] = obs.time;
-                    count += 1;
-                }
-            }
-        }
-    }
-    if count == 3 {
+    if enough_observations(observations) {
         Ok(())
     } else {
         Err(FitError::TooFewObservations)
     }
+}
+
+/// Whether a set of observations can be fit
+///
+/// It needs a full state or 3 distinct position times.
+///
+/// # Arguments
+/// * `observations` - The checked observations of the set
+///
+/// # Returns
+/// * `enough` - True if the set holds a full state or 3 distinct position
+///   times
+fn enough_observations<'a>(observations: impl IntoIterator<Item = &'a CheckedObservation>) -> bool {
+    let mut distinct = [(0.0, 0.0); 3];
+    let mut count = 0;
+    for obs in observations {
+        match obs.measurement {
+            CheckedMeasurement::State { .. } => return true,
+            CheckedMeasurement::Position { .. } => {
+                let seen = distinct[..count]
+                    .iter()
+                    .any(|t| minutes_since_epoch(*t, obs.time) == 0.0);
+                if !seen {
+                    distinct[count] = obs.time;
+                    count += 1;
+                    if count == 3 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Variance of a measurement-noise sigma
@@ -3995,10 +4078,7 @@ pub(crate) fn full_rank(lin: &Linearization) -> bool {
 /// Step test of equation 7 of the fit plan
 ///
 /// The Gauss-Newton step's squared Mahalanobis length, sum of c_i^2, must be
-/// at most max(tolerance^2 * J/max(rows - p, 1), s^2_floor), where rows
-/// counts the data rows and the prior row. J/max(rows - p, 1) estimates the
-/// variance factor, so the test measures the step against the scaled
-/// covariance. It is skipped (fails) when the Jacobian is rank deficient or
+/// at most [`step_threshold`]. It is skipped (fails) when the Jacobian is rank deficient or
 /// the cost isn't finite, since inf <= inf would pass.
 ///
 /// # Arguments
@@ -4013,9 +4093,29 @@ pub(crate) fn step_converged(lin: &Linearization, cost: f64, rows: usize, tolera
     if !full_rank(lin) || !cost.is_finite() {
         return false;
     }
-    let dof = rows.saturating_sub(UNKNOWNS).max(1) as f64;
     let length_sq: f64 = lin.c.iter().map(|c| c * c).sum();
-    length_sq <= (tolerance * tolerance * cost / dof).max(CONVERGENCE_FLOOR)
+    length_sq <= step_threshold(cost, rows, tolerance)
+}
+
+/// Largest squared step length that passes the step test
+///
+/// max(tolerance^2 * J/max(rows - p, 1), rows * s^2_floor), where rows counts
+/// the data rows and the prior row. J/max(rows - p, 1) estimates the
+/// variance factor, so the first term measures the step against the scaled
+/// covariance. The floor is per row, because the roundoff a noise-free fit
+/// stops at is smooth in time and the step it leaves grows with the rows
+/// ([`CONVERGENCE_FLOOR`]).
+///
+/// # Arguments
+/// * `cost` - The cost J at the iterate
+/// * `rows` - The number of rows of b, the prior row included
+/// * `tolerance` - The `tolerance` option
+///
+/// # Returns
+/// * `threshold` - The bound on the squared step length
+fn step_threshold(cost: f64, rows: usize, tolerance: f64) -> f64 {
+    let dof = rows.saturating_sub(UNKNOWNS).max(1) as f64;
+    (tolerance * tolerance * cost / dof).max(rows as f64 * CONVERGENCE_FLOOR)
 }
 
 /// Damping after an accepted step, by Nielsen's rule
@@ -4946,8 +5046,7 @@ fn tangent_converged(
     if !cost.is_finite() || !rows.iter().all(row_on_edge) {
         return false;
     }
-    let dof = rows_b.saturating_sub(UNKNOWNS).max(1) as f64;
-    let threshold = (tolerance * tolerance * cost / dof).max(CONVERGENCE_FLOOR);
+    let threshold = step_threshold(cost, rows_b, tolerance);
     let length_sq: f64 = (0..UNKNOWNS)
         .filter(|&j| !removed_direction(&solve.svd, j))
         .map(|j| solve.tangent[j] * solve.tangent[j])
@@ -5486,6 +5585,248 @@ fn held_to<'a>(problem: &LmProblem<'a>, branches: Branches) -> LmProblem<'a> {
         bstar_width: problem.bstar_width,
         wgs: problem.wgs,
     }
+}
+
+/// Gross outliers set aside before the first fit
+///
+/// Algorithm step 2.7 of the fit plan. With rejection on, every observation
+/// whose normalized residual against the starting candidate is above
+/// [`GROSS_OUTLIER_FACTOR`] times max(median, 1) is set aside, or above the
+/// cutoff if that is larger, so the pre-screen is never stricter than the
+/// passes that recheck it, unless that
+/// would break the rejection limits ([`rejection_allowed`]), in which case
+/// none is. The residuals are the candidate's scores, or one propagation of
+/// an initial GP set, which isn't scored.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `guess` - The starting guess
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `set_aside` - Input indices of the observations set aside, ascending
+pub(crate) fn pre_screen(
+    observations: &[CheckedObservation],
+    guess: &StartingGuess,
+    opts: &FitOptions,
+) -> Vec<usize> {
+    let Some(cutoff) = opts.outlier_cutoff else {
+        return Vec::new();
+    };
+    let computed;
+    let scores: &[f64] = match &guess.scores {
+        Some(scores) => scores,
+        None => {
+            computed = state_scores(
+                observations,
+                &guess.noise,
+                &propagated_states(&guess.sgp4, observations),
+            );
+            &computed
+        }
+    };
+    let limit = outlier_limit(median(scores), GROSS_OUTLIER_FACTOR.max(cutoff));
+    let set_aside: Vec<usize> = (0..scores.len()).filter(|&j| scores[j] > limit).collect();
+    if rejection_allowed(observations, &set_aside, opts.max_rejected_fraction) {
+        set_aside
+    } else {
+        Vec::new()
+    }
+}
+
+/// Outlier passes after a converged fit
+///
+/// Algorithm step 6 of the fit plan. Each pass scores every input
+/// observation against the current fit ([`outlier_scores`]) and flags those
+/// above `cutoff` times max(median, 1) whose residual is above numerical
+/// noise. The passes stop, keeping the current fit, when the flagged set is
+/// the current rejected set, breaks the rejection limits
+/// ([`rejection_allowed`]), or can't be scored. Otherwise the kept
+/// observations are refit on both sides of nearby edges ([`fit_sides`]),
+/// from the current solution and holding its branches; a refit that doesn't
+/// converge is discarded and the passes stop. If the set would still change
+/// after `passes` refits, it is oscillating, and the fit with the lowest
+/// median score over all input observations is kept, the first of equals;
+/// with `passes` 0 the first fit is kept unscored.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `first` - The first fit, which converged
+/// * `rejected` - Input indices of the observations the first fit left out,
+///   ascending
+/// * `cutoff` - The `outlier_cutoff` option
+/// * `passes` - The most refits, [`MAX_OUTLIER_PASSES`] in a fit
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `outcome` - The chosen fit, its rejected set and the builds of every fit
+pub(crate) fn reject_outliers(
+    problem: &LmProblem,
+    first: SideFit,
+    rejected: Vec<usize>,
+    cutoff: f64,
+    passes: usize,
+    opts: &FitOptions,
+) -> OutlierFit {
+    let n = problem.observations.len();
+    let mut iterations = first.iterations;
+    let mut current = (first, rejected);
+    let mut lowest: Option<(f64, SideFit, Vec<usize>)> = None;
+    let done = |(fit, rejected): (SideFit, Vec<usize>), iterations| OutlierFit {
+        fit,
+        rejected,
+        iterations,
+    };
+    if passes == 0 {
+        return done(current, iterations);
+    }
+    for pass in 0..=passes {
+        let held = held_to(problem, current.0.branches);
+        let Some((scores, noisy)) = outlier_scores(&held, &current.0.run.x) else {
+            return done(current, iterations);
+        };
+        let med = median(&scores);
+        if lowest.as_ref().is_none_or(|(m, _, _)| med < *m) {
+            lowest = Some((med, current.0.clone(), current.1.clone()));
+        }
+        let limit = outlier_limit(med, cutoff);
+        let flagged: Vec<usize> = (0..n).filter(|&j| scores[j] > limit && noisy[j]).collect();
+        if flagged == current.1
+            || !rejection_allowed(problem.observations, &flagged, opts.max_rejected_fraction)
+        {
+            return done(current, iterations);
+        }
+        if pass == passes {
+            break;
+        }
+        let kept = kept_indices(n, &flagged);
+        let refit = fit_sides(&held, &kept, &current.0.run.x, opts);
+        iterations += refit.iterations;
+        if refit.run.status != LmStatus::Converged {
+            return done(current, iterations);
+        }
+        current = (refit, flagged);
+    }
+
+    // Still changing after the last refit: the set is oscillating, so keep
+    // the fit with the lowest median score
+    match lowest {
+        Some((_, fit, rejected)) => done((fit, rejected), iterations),
+        None => done(current, iterations),
+    }
+}
+
+/// Normalized residuals of every input observation against a fit
+///
+/// rho_j of each observation, with SGP4 holding the fit's branches as in the
+/// fit itself, and whether its residual is above numerical noise: a position
+/// error above [`OUTLIER_POSITION_FLOOR`] or a velocity error above
+/// [`OUTLIER_VELOCITY_FLOOR`]. Where SGP4 fails, rho_j is infinite and the
+/// residual counts as above noise.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the fit's branches
+/// * `x` - The fit's unknowns
+///
+/// # Returns
+/// * `Some((scores, noisy))` - rho_j and the noise test of each observation,
+///   in input order
+/// * `None` - If SGP4 can't be initialized at `x`
+fn outlier_scores(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<(Vec<f64>, Vec<bool>)> {
+    let sgp4 = held_propagator(problem, x)?;
+    let (scores, noisy) = problem
+        .observations
+        .iter()
+        .zip(problem.noise)
+        .zip(&problem.taus)
+        .map(|((obs, l), &tau)| match sgp4_prop_delta(&sgp4, tau) {
+            Ok(state) => (
+                observation_score(&obs.measurement, l, &state),
+                above_noise(&obs.measurement, &state),
+            ),
+            Err(_) => (f64::INFINITY, true),
+        })
+        .unzip();
+    Some((scores, noisy))
+}
+
+/// Whether an observation's residual is above numerical noise
+///
+/// # Arguments
+/// * `measurement` - The checked measurement
+/// * `state` - The fitted state at the observation time
+///
+/// # Returns
+/// * `noisy` - True if the position error is above
+///   [`OUTLIER_POSITION_FLOOR`], or the velocity error of a state above
+///   [`OUTLIER_VELOCITY_FLOOR`]; true if either isn't finite
+fn above_noise(measurement: &CheckedMeasurement, state: &StateVector) -> bool {
+    let error = |observed: &[f64; 3], computed: &[f64; 3]| {
+        norm(&core::array::from_fn(|k| observed[k] - computed[k]))
+    };
+    let (dr, dv) = match measurement {
+        CheckedMeasurement::State {
+            position, velocity, ..
+        } => (
+            error(position, &state.position),
+            error(velocity, &state.velocity),
+        ),
+        CheckedMeasurement::Position { position, .. } => (error(position, &state.position), 0.0),
+    };
+    !(dr <= OUTLIER_POSITION_FLOOR && dv <= OUTLIER_VELOCITY_FLOOR)
+}
+
+/// Score above which an observation is an outlier
+///
+/// factor * max(median, 1): the median of the scores sets the scale, and the
+/// floor of 1, the noise model's own scale, keeps an observation within
+/// `factor` sigmas of its stated noise from being rejected when the data is
+/// much cleaner than the model error.
+///
+/// # Arguments
+/// * `med` - The median of rho_j over every input observation
+/// * `factor` - The cutoff, as a multiple of the scale
+///
+/// # Returns
+/// * `limit` - The score above which an observation is flagged
+fn outlier_limit(med: f64, factor: f64) -> f64 {
+    factor * med.max(1.0)
+}
+
+/// Whether a set of observations may be rejected
+///
+/// At most floor(`fraction` * N) of the N input observations, and the rest
+/// must still hold a full state or 3 distinct position times.
+///
+/// # Arguments
+/// * `observations` - The checked observations
+/// * `rejected` - Input indices of the observations to reject, ascending
+/// * `fraction` - The `max_rejected_fraction` option
+///
+/// # Returns
+/// * `allowed` - True if the set may be rejected
+fn rejection_allowed(
+    observations: &[CheckedObservation],
+    rejected: &[usize],
+    fraction: f64,
+) -> bool {
+    let cap = (fraction * observations.len() as f64) as usize;
+    let kept = kept_indices(observations.len(), rejected);
+    rejected.len() <= cap && enough_observations(kept.iter().map(|&j| &observations[j]))
+}
+
+/// Input indices of the observations not rejected
+///
+/// # Arguments
+/// * `count` - The number of input observations
+/// * `rejected` - Input indices of the rejected observations, ascending
+///
+/// # Returns
+/// * `kept` - The other indices, ascending
+pub(crate) fn kept_indices(count: usize, rejected: &[usize]) -> Vec<usize> {
+    (0..count)
+        .filter(|j| rejected.binary_search(j).is_err())
+        .collect()
 }
 
 /// Finish a fit at its solution
@@ -9046,6 +9387,9 @@ mod tests {
 
     /// The step test passes on its relative bound or its floor
     ///
+    /// The floor is s^2_floor per row: a squared step of 4e-18 passes with
+    /// 10 rows (floor 1e-17) and fails with 3 (floor 3e-18).
+    ///
     /// # Panics
     /// * If the test uses the wrong bound
     #[test]
@@ -9061,11 +9405,43 @@ mod tests {
         assert!(step_converged(&lin, 100.0, b.len(), 1e-3));
         assert!(!step_converged(&lin, 100.0, b.len(), 1e-5));
 
-        // On a noise-free cost the floor decides
-        b[0] = 0.5e-9;
+        // On a noise-free cost the floor decides, per row
+        b[0] = 2e-9;
         b[UNKNOWNS] = 0.0;
         let lin = linearize(&mut a, &b);
-        assert!(step_converged(&lin, 2.5e-19, b.len(), 1e-3));
+        assert!(step_converged(&lin, 4e-18, b.len(), 1e-3));
+        assert!(!step_converged(&lin, 4e-18, 3, 1e-3));
+    }
+
+    /// Noise-free LEO fits over days stop by the step test
+    ///
+    /// ISS states every 10 minutes over 2, 3 and 5 days: SGP4's roundoff
+    /// leaves a cost of 5e-18 to 6e-17, which a fixed floor of 1e-18 would
+    /// never pass; with the floor per row, each converges to under 1 mm.
+    ///
+    /// # Panics
+    /// * If a fit doesn't converge
+    #[test]
+    fn test_fit_long_noise_free() {
+        let t = truth(2);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        for days in [2.0, 3.0, 5.0] {
+            let count = (days * MINUTES_PER_DAY / 10.0) as usize + 1;
+            let obs = observe_every(&t, TRUTH_DAY - days / 2.0, 10.0, count, true);
+            let result = match fit_gp(&obs, &opts) {
+                Ok(result) => result,
+                Err(err) => panic!("{days} days: {err:?}"),
+            };
+            assert!(
+                result.rms_position < 1e-6,
+                "{days} days: {}",
+                result.rms_position
+            );
+            assert!(result.rejected.is_empty());
+        }
     }
 
     /// Nielsen's damping update
@@ -11217,8 +11593,10 @@ mod tests {
     /// B* = (B*_data/s_m^2 + B*0/s_B^2)/(1/s_m^2 + 1/s_B^2), s_m the data's
     /// marginal sigma: a width of 1e-6 around a center off the truth gives
     /// that value, and widths 1e-2 and 1e6 give the same B*. A 6-hour and a
-    /// 1-day GEO fit, noise-free and noisy, keep B* at the center 0 and
-    /// report the prior width as its sigma.
+    /// 1-day GEO fit, noise-free and noisy, keep B* at the center 0; each
+    /// reports the prior width as its sigma, except the noise-free 1-day fit,
+    /// whose B* column is roundoff that the floored variance factor can turn
+    /// into information.
     ///
     /// # Panics
     /// * If B* or its sigma is off
@@ -11276,7 +11654,9 @@ mod tests {
                 let result = fit_gp(&obs, &epoch_opts(TRUTH_DAY)).expect("fits");
                 let sd = sqrt(result.covariance[6][6]);
                 assert!(abs(result.sgp4.gp.bstar) < 1e-9, "GEO {days} d");
-                assert!(abs(sd - 1e-2) < 1e-6, "GEO {days} d, sigma {sigma}: {sd:e}");
+                if days < 1.0 || sigma > 0.0 {
+                    assert!(abs(sd - 1e-2) < 1e-6, "GEO {days} d, sigma {sigma}: {sd:e}");
+                }
             }
         }
     }
@@ -11340,6 +11720,7 @@ mod tests {
                 .map(|k| if is_state(k) { states[k] } else { positions[k] })
                 .collect();
             let result = fit_gp(&obs, &opts).expect(name);
+            assert!(result.rejected.is_empty(), "{name}: {:?}", result.rejected);
             assert!(
                 result.rms_position < 1e-6,
                 "{name}: {}",
@@ -11561,6 +11942,658 @@ mod tests {
         }
     }
 
+    /// Observations without some of them
+    ///
+    /// # Arguments
+    /// * `obs` - The observations
+    /// * `drop` - Input indices to leave out
+    ///
+    /// # Returns
+    /// * `kept` - The other observations, in order
+    fn without(obs: &[FitObservation], drop: &[usize]) -> Vec<FitObservation> {
+        obs.iter()
+            .enumerate()
+            .filter(|(j, _)| !drop.contains(j))
+            .map(|(_, o)| *o)
+            .collect()
+    }
+
+    /// Largest difference between two fits' unknowns, in standard deviations
+    ///
+    /// # Arguments
+    /// * `a` - The fit whose covariance sets the scale
+    /// * `b` - The other fit
+    ///
+    /// # Returns
+    /// * `apart` - max_i |x_a,i - x_b,i| / sigma_a,i, with lambda wrapped
+    fn sigmas_apart(a: &FitResult, b: &FitResult) -> f64 {
+        let (xa, _) = truth_unknowns(&a.sgp4);
+        let (xb, _) = truth_unknowns(&b.sgp4);
+        (0..UNKNOWNS)
+            .map(|i| {
+                let d = if i == 5 {
+                    wrap_pi(xa[i] - xb[i])
+                } else {
+                    xa[i] - xb[i]
+                };
+                abs(d) / sqrt(a.covariance[i][i])
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Add an offset to a state's velocity
+    ///
+    /// # Arguments
+    /// * `obs` - The observation, a full state
+    /// * `dv` - The offset \[km/s\]
+    ///
+    /// # Panics
+    /// * If the observation is a position
+    fn glitch_velocity(obs: &mut FitObservation, dv: [f64; 3]) {
+        match &mut obs.measurement {
+            FitMeasurement::State { velocity, .. } => {
+                for k in 0..3 {
+                    velocity[k] += dv[k];
+                }
+            }
+            FitMeasurement::Position { .. } => panic!("a state"),
+        }
+    }
+
+    /// Options for the outlier tests on the ISS truth
+    ///
+    /// # Arguments
+    /// * `t` - The truth
+    ///
+    /// # Returns
+    /// * `opts` - The epoch at [`TRUTH_DAY`] and the truth's B* as the prior center
+    fn iss_opts(t: &Sgp4) -> FitOptions {
+        FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        }
+    }
+
+    /// One or two glitches are rejected, and the fit matches one without them
+    ///
+    /// Noisy ISS states over 3 days with a 60 km glitch, then two: exactly the
+    /// glitches are rejected, by the outlier passes (the pre-screen leaves
+    /// them in), and the result is within 0.01 sigma of a fit with them
+    /// removed, which rejects nothing.
+    ///
+    /// # Panics
+    /// * If the rejected set or the result is wrong
+    #[test]
+    fn test_outliers_glitches() {
+        let t = truth(2);
+        let opts = iss_opts(&t);
+        let offsets = [(40, [60.0, 0.0, 0.0]), (90, [0.0, 0.0, -60.0])];
+        for count in [1, 2] {
+            let mut obs = noisy_states(&t, 7);
+            for &(j, dr) in &offsets[..count] {
+                glitch_position(&mut obs[j], dr);
+            }
+            let glitches: Vec<usize> = offsets[..count].iter().map(|o| o.0).collect();
+            let setup = lm_setup(&obs, &opts);
+            assert!(pre_screen(&setup.checked, &setup.guess, &opts).is_empty());
+
+            let result = fit_gp(&obs, &opts).expect("fits");
+            assert_eq!(result.rejected, glitches);
+            assert_eq!(result.residuals.len(), obs.len());
+            let clean = fit_gp(&without(&obs, &glitches), &opts).expect("fits");
+            assert!(clean.rejected.is_empty());
+            let apart = sigmas_apart(&clean, &result);
+            assert!(apart < 0.01, "{count} glitches: {apart} sigma");
+        }
+    }
+
+    /// The pre-screen sets aside a unit error, and it stays rejected
+    ///
+    /// A position in meters read as kilometers among noisy ISS states, 3
+    /// days of them, is set aside before the
+    /// first fit, stays rejected, and the result matches a fit without it.
+    /// When the first fit can't converge, `NotConverged` lists it as
+    /// rejected.
+    ///
+    /// # Panics
+    /// * If the glitch isn't set aside or rejected
+    #[test]
+    fn test_outliers_unit_error() {
+        let t = truth(2);
+        let mut opts = iss_opts(&t);
+        let mut obs = noisy_states(&t, 8);
+        if let FitMeasurement::State { position, .. } = &mut obs[70].measurement {
+            for p in position.iter_mut() {
+                *p *= 1000.0;
+            }
+        }
+        let setup = lm_setup(&obs, &opts);
+        assert_eq!(pre_screen(&setup.checked, &setup.guess, &opts), [70]);
+
+        let result = fit_gp(&obs, &opts).expect("fits");
+        assert_eq!(result.rejected, [70]);
+        let clean = fit_gp(&without(&obs, &[70]), &opts).expect("fits");
+        let apart = sigmas_apart(&clean, &result);
+        assert!(apart < 0.01, "{apart} sigma");
+
+        opts.max_iterations = 1;
+        match fit_gp(&obs, &opts) {
+            Err(FitError::NotConverged(result)) => assert_eq!(result.rejected, [70]),
+            Ok(_) => panic!("converged in one build"),
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+
+    /// An observation the pre-screen set aside returns when it fits
+    ///
+    /// An hour of ISS states before the epoch and one state 8 days earlier,
+    /// with an initial guess 0.001 rev/day off: against the guess, the early
+    /// state is about 340 km off and set aside, while the hour of data is
+    /// within 1 km. The first fit reproduces the orbit, the first outlier
+    /// pass finds that the early state fits, and the refit over all 8 days
+    /// converges and keeps every observation.
+    ///
+    /// # Panics
+    /// * If the state isn't set aside, or doesn't return
+    #[test]
+    fn test_pre_screen_returns() {
+        let t = truth(2);
+        let mut obs = alloc::vec![observe(&t, TRUTH_DAY - 8.0, true)];
+        obs.extend(observe_every(&t, TRUTH_DAY - 1.0 / 24.0, 5.0, 13, true));
+        let mut stale = t.gp.clone();
+        stale.mean_motion += 0.001;
+        let opts = FitOptions {
+            initial_guess: Some(stale),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&obs, &opts);
+        assert_eq!(pre_screen(&setup.checked, &setup.guess, &opts), [0]);
+        let result = fit_gp(&obs, &opts).expect("fits");
+        assert!(result.rejected.is_empty(), "{:?}", result.rejected);
+        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+    }
+
+    /// The pre-screen respects the rejection limits and the switch
+    ///
+    /// Five states scored against the truth: one 10,000 km glitch is set
+    /// aside, two aren't (the cap is floor(0.25*5) = 1), and none is with
+    /// rejection off. A glitched state among positions at 2 distinct times
+    /// isn't set aside, since the rest couldn't be fit.
+    ///
+    /// # Panics
+    /// * If the pre-screen sets aside the wrong observations
+    #[test]
+    fn test_pre_screen_limits() {
+        let t = truth(2);
+        let opts = FitOptions {
+            initial_guess: Some(t.gp.clone()),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let screened = |obs: &[FitObservation], opts: &FitOptions| {
+            let setup = lm_setup(obs, opts);
+            pre_screen(&setup.checked, &setup.guess, opts)
+        };
+        let gross = [10000.0, 0.0, 0.0];
+        let mut obs = observe_every(&t, TRUTH_DAY - 0.1, 30.0, 5, true);
+        glitch_position(&mut obs[1], gross);
+        assert_eq!(screened(&obs, &opts), [1]);
+        let off = FitOptions {
+            outlier_cutoff: None,
+            ..opts.clone()
+        };
+        assert!(screened(&obs, &off).is_empty());
+        glitch_position(&mut obs[3], gross);
+        assert!(screened(&obs, &opts).is_empty());
+
+        // The state is the only way to fit: positions at 2 distinct times
+        let mut state = observe(&t, TRUTH_DAY - 0.05, true);
+        glitch_position(&mut state, gross);
+        let obs = [
+            state,
+            observe(&t, TRUTH_DAY - 0.04, false),
+            observe(&t, TRUTH_DAY - 0.04, false),
+            observe(&t, TRUTH_DAY - 0.02, false),
+        ];
+        assert!(screened(&obs, &opts).is_empty());
+    }
+
+    /// Honest large stated noise isn't rejected when the data is clean
+    ///
+    /// GPS-like states with 50 m noise, far below the model error, and 20%
+    /// radar positions with 50 km noise, stated honestly: the median score
+    /// is far below 1, and the floor keeps every radar observation.
+    ///
+    /// # Panics
+    /// * If any observation is rejected
+    #[test]
+    fn test_outliers_floor() {
+        let t = truth(2);
+        let mut rng = 77;
+        let mut obs = observe_every(&t, TRUTH_DAY - 1.0, 10.0, 145, true);
+        for o in obs.iter_mut() {
+            add_noise(o, 0.05, 5e-5, &mut rng);
+            if let FitMeasurement::State { noise, .. } = &mut o.measurement {
+                *noise = Some(FitStateNoise::Sigmas {
+                    position: 0.05,
+                    velocity: 5e-5,
+                });
+            }
+        }
+        let start = TRUTH_DAY - 1.0 + 5.0 / MINUTES_PER_DAY;
+        let mut radar = observe_every(&t, start, 40.0, 36, false);
+        for o in radar.iter_mut() {
+            add_noise(o, 50.0, 0.0, &mut rng);
+            if let FitMeasurement::Position { noise, .. } = &mut o.measurement {
+                *noise = Some(FitPositionNoise::Sigma(50.0));
+            }
+        }
+        obs.extend(radar);
+        let result = fit_gp(&obs, &iss_opts(&t)).expect("fits");
+        assert!(result.rejected.is_empty(), "{:?}", result.rejected);
+        assert!(result.variance_factor.expect("dof") < 0.2);
+    }
+
+    /// The rejected set doesn't depend on the noise level
+    ///
+    /// ISS states over 3 days with noise 0.01, 1 and 100 times the model
+    /// error, and glitches on the same two states, sized 60 km or 60 times
+    /// the noise: the same two are rejected each time.
+    ///
+    /// # Panics
+    /// * If the rejected set changes
+    #[test]
+    fn test_outliers_noise_scale() {
+        let t = truth(2);
+        let n = rad_per_min(t.gp.mean_motion);
+        for scale in [0.01, 1.0, 100.0] {
+            let sigma = scale * MODEL_ERROR_SIGMA;
+            let mut rng = 31;
+            let mut obs = observe_every(&t, TRUTH_DAY - 1.5, 30.0, 145, true);
+            for o in obs.iter_mut() {
+                add_noise(o, sigma, n / SECONDS_PER_MINUTE * sigma, &mut rng);
+            }
+            let size = 60.0 * scale.max(1.0);
+            glitch_position(&mut obs[40], [size, 0.0, 0.0]);
+            glitch_position(&mut obs[90], [0.0, 0.0, -size]);
+            let result = match fit_gp(&obs, &iss_opts(&t)) {
+                Ok(result) => result,
+                Err(err) => panic!("noise {scale}: {err:?}"),
+            };
+            assert_eq!(result.rejected, [40, 90], "noise {scale}");
+        }
+    }
+
+    /// A state with a good position and a bad velocity is rejected
+    ///
+    /// Noise-free ISS states over a day, one with 100 m/s added to its
+    /// velocity: it is rejected, and its position fits to well under 1 mm.
+    /// From a fit without it, the first pass keeps it out with no refit: only
+    /// the velocity floor flags it there.
+    ///
+    /// # Panics
+    /// * If the state isn't rejected
+    #[test]
+    fn test_outliers_velocity_glitch() {
+        let t = truth(2);
+        let mut obs = observe_every(&t, TRUTH_DAY - 0.5, 10.0, 145, true);
+        glitch_velocity(&mut obs[50], [0.1, 0.0, 0.0]);
+        let result = fit_gp(&obs, &iss_opts(&t)).expect("fits");
+        assert_eq!(result.rejected, [50]);
+        let residual = &result.residuals[50];
+        assert!(norm(&residual.position) < 1e-6, "{:?}", residual.position);
+        let dv = norm(&residual.velocity.expect("a state"));
+        assert!(abs(dv - 0.1) < 1e-6, "{dv}");
+
+        let setup = lm_setup(&obs, &iss_opts(&t));
+        let problem = setup_problem(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let rejected = alloc::vec![50];
+        let first = fit_sides(
+            &problem,
+            &kept_indices(obs.len(), &rejected),
+            &x0,
+            &setup.opts,
+        );
+        let outcome = reject_outliers(&problem, first.clone(), rejected, 10.0, 1, &setup.opts);
+        assert_eq!(outcome.rejected, [50]);
+        assert_eq!(outcome.fit, first);
+        assert_eq!(outcome.iterations, first.iterations);
+    }
+
+    /// The same outlier in a position and in a state is rejected in both
+    ///
+    /// Noisy ISS states over 3 days, every other one turned into a position;
+    /// one position and one state get 30 sigma in every measured component,
+    /// so both score about 30, and both are rejected.
+    ///
+    /// # Panics
+    /// * If either isn't rejected
+    #[test]
+    fn test_outliers_normalization() {
+        let t = truth(2);
+        let n = rad_per_min(t.gp.mean_motion);
+        let sigma_v = n / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
+        let mut obs = noisy_states(&t, 9);
+        for o in obs.iter_mut().skip(1).step_by(2) {
+            if let FitMeasurement::State { position, .. } = o.measurement {
+                *o = new_fit_observation(
+                    o.datetime,
+                    FitMeasurement::Position {
+                        frame: CoordinateFrame::TEME,
+                        position,
+                        noise: None,
+                    },
+                );
+            }
+        }
+        glitch_position(&mut obs[61], [30.0, 30.0, 30.0]);
+        glitch_position(&mut obs[100], [30.0, -30.0, 30.0]);
+        glitch_velocity(
+            &mut obs[100],
+            [30.0 * sigma_v, 30.0 * sigma_v, -30.0 * sigma_v],
+        );
+        let result = fit_gp(&obs, &iss_opts(&t)).expect("fits");
+        assert_eq!(result.rejected, [61, 100]);
+    }
+
+    /// A wrongly rejected observation returns once the fit improves
+    ///
+    /// From a fit that left out a good state as well as a 60 km glitch, as an
+    /// early pass on a poor fit might, the next pass finds that the good
+    /// state fits and keeps it, and the glitch stays rejected.
+    ///
+    /// # Panics
+    /// * If the good state stays rejected
+    #[test]
+    fn test_outliers_wrongly_flagged() {
+        let t = truth(2);
+        let opts = iss_opts(&t);
+        let mut obs = noisy_states(&t, 10);
+        glitch_position(&mut obs[90], [0.0, 60.0, 0.0]);
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let early = alloc::vec![41, 90];
+        let first = fit_sides(&problem, &kept_indices(obs.len(), &early), &x0, &opts);
+        assert_eq!(first.run.status, LmStatus::Converged);
+        let outcome = reject_outliers(&problem, first, early, 10.0, MAX_OUTLIER_PASSES, &opts);
+        assert_eq!(outcome.rejected, [90]);
+        assert_eq!(outcome.fit.run.status, LmStatus::Converged);
+    }
+
+    /// The first fit of an outlier test: a 60 km glitch kept in
+    ///
+    /// # Arguments
+    /// * `t` - The ISS truth
+    /// * `setup` - Its setup, from [`noisy_states`] with the glitch on state 90
+    ///
+    /// # Returns
+    /// * `first` - The fit on every observation
+    fn glitched_first_fit(setup: &LmSetup) -> SideFit {
+        let problem = setup_problem(setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        fit_sides(&problem, &all_kept(setup), &x0, &setup.opts)
+    }
+
+    /// Setup for the pass-limit and refit tests
+    ///
+    /// # Arguments
+    /// * `t` - The ISS truth
+    ///
+    /// # Returns
+    /// * `setup` - Noisy states with a 60 km glitch on state 90
+    fn glitched_setup(t: &Sgp4) -> LmSetup {
+        let mut obs = noisy_states(t, 12);
+        glitch_position(&mut obs[90], [0.0, 60.0, 0.0]);
+        lm_setup(&obs, &iss_opts(t))
+    }
+
+    /// The pass limit keeps the fit with the lowest median score
+    ///
+    /// With one pass allowed, from a fit that kept a 60 km glitch, the pass
+    /// flags it and refits; the limit is then reached, and the refit, whose
+    /// median score is lower, is kept with its rejected set. With none
+    /// allowed, the first fit is kept.
+    ///
+    /// # Panics
+    /// * If the wrong fit is kept
+    #[test]
+    fn test_outliers_pass_limit() {
+        let t = truth(2);
+        let setup = glitched_setup(&t);
+        let problem = setup_problem(&setup);
+        let first = glitched_first_fit(&setup);
+        let opts = &setup.opts;
+        let none = reject_outliers(&problem, first.clone(), Vec::new(), 10.0, 0, opts);
+        assert_eq!(none.fit, first);
+        assert!(none.rejected.is_empty());
+        let one = reject_outliers(&problem, first.clone(), Vec::new(), 10.0, 1, opts);
+        assert_eq!(one.rejected, [90]);
+        assert_ne!(one.fit.run.x, first.run.x);
+        assert_eq!(one.iterations, first.iterations + one.fit.iterations);
+    }
+
+    /// A refit that doesn't converge is discarded
+    ///
+    /// From a fit that kept a 60 km glitch, a refit limited to one build
+    /// can't converge, so the first fit and its empty rejected set are kept,
+    /// with the refit's builds counted.
+    ///
+    /// # Panics
+    /// * If the refit is kept
+    #[test]
+    fn test_outliers_refit_fails() {
+        let t = truth(2);
+        let setup = glitched_setup(&t);
+        let problem = setup_problem(&setup);
+        let first = glitched_first_fit(&setup);
+        let mut opts = setup.opts.clone();
+        opts.max_iterations = 1;
+        let outcome = reject_outliers(
+            &problem,
+            first.clone(),
+            Vec::new(),
+            10.0,
+            MAX_OUTLIER_PASSES,
+            &opts,
+        );
+        assert_eq!(outcome.fit, first);
+        assert!(outcome.rejected.is_empty());
+        assert!(outcome.iterations > first.iterations);
+    }
+
+    /// Nothing is rejected from 3 observations
+    ///
+    /// floor(0.25*3) = 0, so a 100 km glitch on one of 3 states stays in.
+    ///
+    /// # Panics
+    /// * If anything is rejected
+    #[test]
+    fn test_outliers_three_observations() {
+        let t = truth(2);
+        let mut obs = observe_every(&t, TRUTH_DAY - 0.1, 30.0, 3, true);
+        glitch_position(&mut obs[1], [100.0, 0.0, 0.0]);
+        let result = match fit_gp(&obs, &epoch_opts(TRUTH_DAY)) {
+            Ok(result) => result,
+            Err(FitError::NotConverged(result)) => *result,
+            Err(err) => panic!("{err:?}"),
+        };
+        assert!(result.rejected.is_empty());
+    }
+
+    /// A glitched nearest state loses the start and is rejected
+    ///
+    /// Noise-free ISS states over half a day up to the epoch: with a glitch
+    /// on the last state, or on the last two, another candidate starts the
+    /// fit, the glitches are rejected, and the fit matches one with them
+    /// removed to 1 mm.
+    ///
+    /// # Panics
+    /// * If a glitch wins the start, isn't rejected, or moves the fit
+    #[test]
+    fn test_glitched_start_fit() {
+        let t = truth(2);
+        let clean = observe_every(&t, TRUTH_DAY - 0.5, 10.0, 73, true);
+        let last = clean.len() - 1;
+        let opts = iss_opts(&t);
+        let glitches = [(last, [100.0, 0.0, 0.0]), (last - 1, [0.0, -50.0, 20.0])];
+        for count in [1, 2] {
+            let mut obs = clean.clone();
+            for &(j, dr) in &glitches[..count] {
+                glitch_position(&mut obs[j], dr);
+            }
+            let mut dropped: Vec<usize> = glitches[..count].iter().map(|g| g.0).collect();
+            dropped.sort_unstable();
+            let g = guess(&obs, &opts).expect("guess");
+            assert!(!dropped.contains(&g.source.expect("data")));
+            let result = fit_gp(&obs, &opts).expect("fits");
+            assert_eq!(result.rejected, dropped);
+            let removed = fit_gp(&without(&obs, &dropped), &opts).expect("fits");
+            for o in &clean {
+                let d = distance(&result.sgp4, &removed.sgp4, &o.datetime);
+                assert!(d < 1e-6, "{count} glitches: {d} km");
+            }
+        }
+    }
+
+    /// The rejection limits keep the previous rejected set in the passes
+    ///
+    /// Two 60 km glitches among noisy ISS states, with at most 1 observation
+    /// rejected: from a fit that already rejects one glitch, a pass that
+    /// flags both breaks the cap, so the fit and its rejected set are kept
+    /// with no refit. Through `fit_gp`, the first pass breaks the cap and
+    /// nothing is rejected.
+    ///
+    /// # Panics
+    /// * If the passes reject past the cap
+    #[test]
+    fn test_outliers_cap_keeps_previous() {
+        let t = truth(2);
+        let opts = FitOptions {
+            max_rejected_fraction: 0.01,
+            ..iss_opts(&t)
+        };
+        let mut obs = noisy_states(&t, 13);
+        glitch_position(&mut obs[40], [60.0, 0.0, 0.0]);
+        glitch_position(&mut obs[90], [0.0, 0.0, -60.0]);
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let rejected = alloc::vec![90];
+        let first = fit_sides(&problem, &kept_indices(obs.len(), &rejected), &x0, &opts);
+        let outcome = reject_outliers(&problem, first.clone(), rejected, 10.0, 10, &opts);
+        assert_eq!(outcome.rejected, [90]);
+        assert_eq!(outcome.fit, first);
+        assert_eq!(outcome.iterations, first.iterations);
+
+        let result = fit_gp(&obs, &opts).expect("fits");
+        assert!(result.rejected.is_empty(), "{:?}", result.rejected);
+    }
+
+    /// The rejection limits: the cap and a set that can still be fit
+    ///
+    /// A state and positions at 3 distinct times: rejecting the state leaves
+    /// a set that can be fit, but not once a position time is rejected too,
+    /// or when two positions share a time; the cap is floor(fraction * N).
+    ///
+    /// # Panics
+    /// * If a limit is misjudged
+    #[test]
+    fn test_rejection_allowed() {
+        let t = truth(2);
+        let obs = [
+            observe(&t, TRUTH_DAY - 0.05, true),
+            observe(&t, TRUTH_DAY - 0.04, false),
+            observe(&t, TRUTH_DAY - 0.03, false),
+            observe(&t, TRUTH_DAY - 0.02, false),
+        ];
+        let (checked, _, _) = prepare(&obs, &epoch_opts(TRUTH_DAY));
+        assert!(rejection_allowed(&checked, &[0], 0.25));
+        assert!(!rejection_allowed(&checked, &[0, 1], 0.49));
+        assert!(!rejection_allowed(&checked, &[0], 0.2));
+        assert!(rejection_allowed(&checked, &[], 0.2));
+
+        let same_time = [obs[0], obs[1], obs[1], obs[3]];
+        let (checked, _, _) = prepare(&same_time, &epoch_opts(TRUTH_DAY));
+        assert!(!rejection_allowed(&checked, &[0], 0.25));
+        assert!(rejection_allowed(&checked, &[1], 0.25));
+    }
+
+    /// With rejection off, nothing is set aside or rejected
+    ///
+    /// A 60 km glitch among noisy ISS states stays in, and the fit's RMS is
+    /// above that of the fit that rejects it.
+    ///
+    /// # Panics
+    /// * If anything is rejected
+    #[test]
+    fn test_outliers_off() {
+        let t = truth(2);
+        let mut obs = noisy_states(&t, 14);
+        glitch_position(&mut obs[90], [0.0, 60.0, 0.0]);
+        let on = fit_gp(&obs, &iss_opts(&t)).expect("fits");
+        assert_eq!(on.rejected, [90]);
+        let off = FitOptions {
+            outlier_cutoff: None,
+            ..iss_opts(&t)
+        };
+        let result = fit_gp(&obs, &off).expect("fits");
+        assert!(result.rejected.is_empty());
+        assert!(result.rms_position > on.rms_position);
+    }
+
+    /// The pre-screen is never stricter than the cutoff
+    ///
+    /// Five states scored against the truth, one 370 km off, which scores
+    /// about 150: set aside at the default cutoff, where the pre-screen uses
+    /// 100, and kept with a cutoff of 200.
+    ///
+    /// # Panics
+    /// * If the pre-screen uses the wrong factor
+    #[test]
+    fn test_pre_screen_high_cutoff() {
+        let t = truth(2);
+        let mut obs = observe_every(&t, TRUTH_DAY - 0.1, 30.0, 5, true);
+        glitch_position(&mut obs[1], [370.0, 0.0, 0.0]);
+        let opts = FitOptions {
+            initial_guess: Some(t.gp.clone()),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&obs, &opts);
+        assert_eq!(pre_screen(&setup.checked, &setup.guess, &opts), [1]);
+        let high = FitOptions {
+            outlier_cutoff: Some(200.0),
+            ..opts
+        };
+        assert!(pre_screen(&setup.checked, &setup.guess, &high).is_empty());
+    }
+
+    /// An observation SGP4 can't reach is set aside, but fails the finish
+    ///
+    /// ISS states over a day and one dated 101 years later: SGP4 can't
+    /// propagate to it, so it scores infinity and the pre-screen sets it
+    /// aside; the fit converges without it, but every observation needs a
+    /// residual, so `fit_gp` returns the SGP4 error.
+    ///
+    /// # Panics
+    /// * If the error is wrong
+    #[test]
+    fn test_outliers_unreachable_time() {
+        let t = truth(2);
+        let mut obs = observe_every(&t, TRUTH_DAY - 0.5, 30.0, 49, true);
+        let mut far = obs[10];
+        far.datetime.year += 101;
+        obs.push(far);
+        let opts = iss_opts(&t);
+        let setup = lm_setup(&obs, &opts);
+        assert_eq!(pre_screen(&setup.checked, &setup.guess, &opts), [49]);
+        match fit_gp(&obs, &opts) {
+            Err(FitError::Sgp4(Sgp4Error::InvalidDeltaT)) => {}
+            Ok(_) => panic!("fitted"),
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+
     /// Monte Carlo statistics of a fit with K noisy data sets
     ///
     /// # Arguments
@@ -11575,8 +12608,8 @@ mod tests {
     ///   unknown over its standard error
     ///
     /// # Panics
-    /// * If a fit fails, takes more than 15 builds, or its covariance isn't
-    ///   positive definite
+    /// * If a fit fails, takes more than 15 builds, rejects an observation, or
+    ///   its covariance isn't positive definite
     fn monte_carlo(
         make: &dyn Fn(u64) -> Vec<FitObservation>,
         opts: &FitOptions,
@@ -11594,6 +12627,11 @@ mod tests {
                 result.iterations <= 15,
                 "seed {seed}: {} builds",
                 result.iterations
+            );
+            assert!(
+                result.rejected.is_empty(),
+                "seed {seed}: {:?}",
+                result.rejected
             );
             let (x, _) = truth_unknowns(&result.sgp4);
             let mut d: [f64; UNKNOWNS] = core::array::from_fn(|i| x[i] - x_true[i]);
