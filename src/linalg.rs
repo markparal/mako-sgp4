@@ -291,6 +291,9 @@ pub(crate) fn damped_step<const N: usize>(svd: &Svd<N>, c: &[f64; N], mu: f64) -
 /// # Returns
 /// * `Some(l)` - The lower-triangular factor
 /// * `None` - If `a` isn't positive definite or holds a non-finite value
+// The fit factors its noise by QR (decision on the noise model); the solver
+// tests keep Cholesky for their normal-equations comparison
+#[cfg(test)]
 pub(crate) fn cholesky<const N: usize>(a: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {
     let mut l = [[0.0; N]; N];
     for j in 0..N {
@@ -318,7 +321,7 @@ pub(crate) fn cholesky<const N: usize>(a: &[[f64; N]; N]) -> Option<[[f64; N]; N
 /// x = L^-1*y.
 ///
 /// # Arguments
-/// * `l` - The lower-triangular factor from [`cholesky`]
+/// * `l` - A lower-triangular matrix with a nonzero diagonal
 /// * `y` - The right-hand side
 ///
 /// # Returns

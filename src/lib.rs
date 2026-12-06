@@ -27,14 +27,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod common;
-// The crate-internal helpers are not yet called outside their own tests;
-// remove this allow once `fit_gp` uses all of them (implementation step 7)
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod fit;
 pub mod gp;
-// Not yet called outside its own tests; remove this allow once the GP fit
-// uses all of it (implementation step 6)
-#[cfg_attr(not(test), allow(dead_code))]
 mod linalg;
 mod math;
 pub mod sgp4;
@@ -45,7 +39,7 @@ pub use common::{CoordinateFrame, StateVector, WGS72, WGS84, Wgs, calc_period, d
 #[doc(inline)]
 pub use fit::{
     FitError, FitMeasurement, FitObservation, FitOptions, FitPositionNoise, FitResidual, FitResult,
-    FitStateNoise, GpMetadata, new_fit_observation,
+    FitStateNoise, GpMetadata, fit_gp, new_fit_observation,
 };
 #[doc(inline)]
 pub use gp::{

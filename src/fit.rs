@@ -1,8 +1,9 @@
 //! Module for fitting a general perturbations element set to timestamped
 //! states and positions.
 //!
-//! The public types describe the fit's input and output: observations
-//! ([`FitObservation`]) with optional measurement noise, options
+//! [`fit_gp`] fits a GP element set to timestamped TEME states and
+//! positions. The public types describe the fit's input and output:
+//! observations ([`FitObservation`]) with optional measurement noise, options
 //! ([`FitOptions`]), and the result ([`FitResult`]) or error ([`FitError`]).
 //! Each observation pairs a time with a [`FitMeasurement`], so one fit can
 //! mix kinds of measurement. Observations are built with
@@ -16,10 +17,11 @@
 //! time helpers that place observations relative to the fit epoch, the
 //! validation of the input, the noise model, the starting guess (the
 //! fixed-point loop and the candidates built from full states and from
-//! Gibbs/Herrick-Gibbs triples of positions), and the Levenberg-Marquardt
+//! Gibbs/Herrick-Gibbs triples of positions), the Levenberg-Marquardt
 //! solve, which holds the branch choices SGP4 makes from the elements, slides
 //! along an edge between branches it reaches, and fits both sides of the
-//! edges near its result.
+//! edges near its result, and the finish: the covariance, the output element
+//! set and the residuals.
 
 // ------------------
 // External Libraries
@@ -36,7 +38,7 @@ use core::fmt;
 use crate::common::{CoordinateFrame, StateVector, WGS72, Wgs, deg2rad};
 use crate::gp::GenPerturbElementSet;
 use crate::linalg::{Svd, damped_step, householder_qr, jacobi_svd, solve_lower, svd_project};
-use crate::math::{abs, atan2, cos, rem_euclid, sin, sqrt};
+use crate::math::{abs, atan2, cos, rem_euclid, round, sin, sqrt};
 use crate::sgp4::{
     Branches, C3_E, DEEP_SPACE_PERIOD, HALF_DAY_BAND_E, HALF_DAY_E, HALF_DAY_N, RAAN_RATE_I,
     SIMPLIFIED_DRAG_HP, Sgp4, Sgp4Error, WHOLE_DAY_N, init_sgp4, init_sgp4_with_branches,
@@ -395,6 +397,8 @@ pub(crate) struct Candidate {
     pub source: usize,
 
     /// Input indices of every observation the candidate used
+    // Read by the tests now; the outlier pre-screen (step 8) will use it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub used: Vec<usize>,
 
     /// Distance of the source from the fit epoch \[min\]
@@ -422,6 +426,8 @@ pub(crate) struct StartingGuess {
     pub branches: Branches,
 
     /// Reference mean motion n0 of the noise model \[rad/min\]
+    // Read by the tests now; the outlier passes (step 8) will use it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub n0: f64,
 
     /// Noise factor L_j of every observation, in input order, built from n0
@@ -432,11 +438,15 @@ pub(crate) struct StartingGuess {
 
     /// Input index of the winning candidate's source; `None` with an
     /// initial GP set
+    // Read by the tests now; the outlier pre-screen (step 8) will use it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub source: Option<usize>,
 
     /// Normalized residual rho_j of every observation against the winning
     /// candidate, in input order; `None` with an initial GP set, which is
     /// not scored
+    // Read by the tests now; the outlier pre-screen (step 8) will use it
+    #[cfg_attr(not(test), allow(dead_code))]
     pub scores: Option<Vec<f64>>,
 }
 
@@ -524,8 +534,13 @@ pub(crate) struct LmRun {
     pub active: Vec<ActiveEdge>,
 
     /// The linearization at the last iterate, if the run built one there
-    /// (it stopped by the step test or the damping limit)
+    /// (it stopped by the step test, the damping limit or [`LmStatus::Across`])
     pub linearization: Option<Linearization>,
+
+    /// For [`LmStatus::Across`], the cost the slide along the edges is
+    /// predicted to reach: J minus the predicted reduction of the undamped
+    /// step along them
+    pub slide_floor: Option<f64>,
 }
 
 /// An edge a Levenberg-Marquardt run is held against
@@ -602,7 +617,8 @@ pub(crate) struct EdgeScan {
 
 /// Result of fitting both sides of the edges near a fit
 ///
-/// The run with the lowest cost and the branch choices it held.
+/// The run with the lowest cost, the branch choices it held, and the
+/// Jacobian builds of every run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SideFit {
     /// The chosen run
@@ -610,6 +626,9 @@ pub(crate) struct SideFit {
 
     /// Branch choices the chosen run held
     pub branches: Branches,
+
+    /// Jacobian builds summed over the first run and every run across an edge
+    pub iterations: usize,
 }
 
 // -----
@@ -876,6 +895,12 @@ pub(crate) enum LmStatus {
 
     /// SGP4 couldn't evaluate the starting point at every kept observation
     StartFailed,
+
+    /// Stopped on its active edges, which hold back a Gauss-Newton step that
+    /// is predicted to lower the cost by more than the tie margin of
+    /// [`replaces_best`]: the optimum is across them. Only a run that may
+    /// stop early ([`fit_sides`]' first run) stops this way
+    Across,
 }
 
 /// Direction of a finite difference
@@ -1373,6 +1398,128 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
     }
 }
 
+/// Fit a general perturbations element set to timestamped observations
+///
+/// Finds the GP element set whose SGP4 propagation best matches the
+/// observations in weighted least squares: TEME full states and positions,
+/// mixed freely, each weighted by SGP4's model error plus its own measurement
+/// noise. The fit runs in equinoctial elements plus B*, starts from
+/// `opts.initial_guess` or from the data, holds the SGP4 branches its start
+/// chooses, and also fits the other side of any branch edge its result is
+/// against or near, keeping the better side. The epoch is
+/// `opts.epoch` or the latest observation time, rounded to the TLE epoch
+/// resolution (1e-8 day), so the result can be written as a TLE or OMM
+/// without moving the orbit.
+///
+/// Residuals and RMS values come from the returned `sgp4`, so they describe
+/// exactly what is propagated. The covariance is the formal least-squares
+/// covariance: it assumes independent errors, so it is optimistic for dense
+/// data, because SGP4's model error is correlated in time. The residual RMS
+/// and the prediction error against held-out data are better measures of a
+/// GP set's accuracy. Leap seconds are not handled: an arc that spans one is
+/// 1 s off after it, as SGP4 itself is.
+///
+/// # Arguments
+/// * `observations` - The observations, in any order, repeated times allowed
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `result` - The fitted element set, its residuals and its covariance
+///
+/// # Errors
+/// * [`FitError::InvalidOptions`] - If an option is out of range
+/// * [`FitError::InvalidObservation`] - If an observation is invalid
+/// * [`FitError::TooFewObservations`] - If there is no full state and fewer
+///   than 3 distinct position times
+/// * [`FitError::Sgp4`] - If SGP4 rejects the initial GP set, can't propagate
+///   it to the epoch, or rejects the fitted elements
+/// * [`FitError::StartingGuessFailed`] - If no starting guess can be built,
+///   or SGP4 can't evaluate the starting guess at every observation
+/// * [`FitError::Underdetermined`] - If the observations don't determine
+///   every unknown at the solution
+/// * [`FitError::NotConverged`] - If the fit stopped at the iteration cap or
+///   the damping ceiling, or SGP4 couldn't evaluate a Jacobian column; holds
+///   the best solution, filled in as a normal result
+///
+/// # Examples
+/// ```rust
+/// use mako_sgp4::{
+///     CoordinateFrame, FitMeasurement, FitOptions, FitPositionNoise, fit_gp, from_tle_lines,
+///     new_fit_observation, sgp4_prop_datetime,
+/// };
+///
+/// // Observe the ISS from its TLE: full states every 30 minutes for 6 hours,
+/// // and positions with 100 m measurement noise in between
+/// let line1 = "1 25544U 98067A   21035.14486477  .00001026  00000-0  26816-4 0  9998";
+/// let line2 = "2 25544  51.6455 280.7636 0002243 335.6496 186.1723 15.48938788267977";
+/// let truth = from_tle_lines(line1, line2, None).unwrap();
+/// let mut observations = Vec::new();
+/// for k in 0..24 {
+///     let mut datetime = truth.gp.epoch_datetime;
+///     datetime.minute += 15 * k;
+///     datetime.hour += datetime.minute / 60;
+///     datetime.minute %= 60;
+///     let state = sgp4_prop_datetime(&truth, &datetime).unwrap();
+///     let measurement = if k % 2 == 0 {
+///         FitMeasurement::State {
+///             frame: CoordinateFrame::TEME,
+///             position: state.position,
+///             velocity: state.velocity,
+///             noise: None,
+///         }
+///     } else {
+///         FitMeasurement::Position {
+///             frame: CoordinateFrame::TEME,
+///             position: state.position,
+///             noise: Some(FitPositionNoise::Sigma(0.1)),
+///         }
+///     };
+///     observations.push(new_fit_observation(datetime, measurement));
+/// }
+///
+/// // Fit with the TLE's B* as the prior center, and name the result
+/// let mut opts = FitOptions::default();
+/// opts.bstar_prior_center = Some(truth.gp.bstar);
+/// opts.metadata.catalog_number = Some(25544);
+/// let result = fit_gp(&observations, &opts).unwrap();
+///
+/// // The fit reproduces the TLE's orbit to well under a meter
+/// assert!(result.rms_position < 1e-3);
+/// assert!(result.rms_velocity.unwrap() < 1e-6);
+/// assert_eq!(result.sgp4.gp.satellite_catalog_number, 25544);
+/// assert_eq!(result.residuals.len(), observations.len());
+/// assert!(result.residuals[1].velocity.is_none());
+/// assert!(result.residuals[0].position_ric[0].abs() < 1e-3);
+/// assert!(result.residuals[0].velocity_ric.is_some());
+/// assert!(result.rejected.is_empty());
+/// assert!(result.covariance[0][0] > 0.0);
+/// assert_eq!(result.retrograde_factor, 1.0);
+/// assert!(result.variance_factor.is_some());
+/// assert!(result.iterations >= 1);
+/// ```
+pub fn fit_gp(observations: &[FitObservation], opts: &FitOptions) -> Result<FitResult, FitError> {
+    let checked = validate_input(observations, opts)?;
+    let times: Vec<DateTime> = observations.iter().map(|obs| obs.datetime).collect();
+    let epoch = fit_epoch(&times, opts.epoch.as_ref())
+        .ok_or(FitError::InvalidOptions { field: "epoch" })?;
+    let guess = starting_guess(&checked, &epoch, opts)?;
+    let problem = lm_problem(&checked, &guess, opts);
+    let kept: Vec<usize> = (0..checked.len()).collect();
+    let x0 = unknowns(&guess.elements, guess.bstar);
+    let fit = fit_sides(&problem, &kept, &x0, opts);
+    if fit.run.status == LmStatus::StartFailed {
+        return Err(FitError::StartingGuessFailed);
+    }
+    let held = held_to(&problem, fit.branches);
+    let mut result = finish(&held, &kept, &fit.run.x, opts)?;
+    result.iterations = fit.iterations;
+    if fit.run.status == LmStatus::Converged {
+        Ok(result)
+    } else {
+        Err(FitError::NotConverged(Box::new(result)))
+    }
+}
+
 /// Validate the fit input
 ///
 /// Algorithm step 1 of the fit plan: the options, then each observation in
@@ -1845,6 +1992,9 @@ pub(crate) fn julian_date(datetime: &DateTime) -> Option<(f64, f64)> {
 ///
 /// # Returns
 /// * `f_r` - +1.0 for an inclination up to 90 degrees, -1.0 above
+// The fit takes f_r from a state ([`state_retrograde_factor`]); the tests
+// build equinoctial elements from classical ones
+#[cfg(test)]
 pub(crate) fn retrograde_factor(inclination: f64) -> f64 {
     if inclination <= PI / 2.0 { 1.0 } else { -1.0 }
 }
@@ -1860,6 +2010,9 @@ pub(crate) fn retrograde_factor(inclination: f64) -> f64 {
 /// # Returns
 /// * `(elements, f_r)` - The equinoctial elements and the retrograde factor
 ///   they use
+// The fit starts from states, not classical elements; the tests use it to
+// build truths and check the round trip of equation 9
+#[cfg(test)]
 pub(crate) fn classical_to_equinoctial(
     classical: &ClassicalElements,
 ) -> (EquinoctialElements, f64) {
@@ -1950,7 +2103,7 @@ pub(crate) fn equinoctial_to_classical(
 /// Retrograde factor for a state vector
 ///
 /// Uses the sign of the angular momentum's z component, so an orbit counts as
-/// prograde up to and including 90 degrees, as in [`retrograde_factor`].
+/// prograde up to and including 90 degrees.
 ///
 /// # Arguments
 /// * `r` - The position \[km\]
@@ -3934,6 +4087,38 @@ pub(crate) fn levenberg_marquardt(
     x0: &[f64; UNKNOWNS],
     opts: &FitOptions,
 ) -> LmRun {
+    lm_loop(problem, kept, x0, opts, false)
+}
+
+/// Levenberg-Marquardt, optionally stopping when the optimum is across an edge
+///
+/// [`levenberg_marquardt`], except that with `stop_across` the run stops
+/// with [`LmStatus::Across`] at an iterate on its active edges, after the
+/// step test along them fails and no edge is released, if the undamped
+/// Gauss-Newton step is predicted to lower the cost by more than the
+/// undamped step along the edges by more than the tie margin
+/// ([`tie_margin`]). The edges then hold back a step the data wants by more
+/// than a tie, so the optimum is across them, and sliding along a curved
+/// edge to its constrained optimum can take many iterations that the run
+/// across makes unnecessary.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The starting point
+/// * `opts` - The fit options, for the iteration cap, tolerance and damping
+/// * `stop_across` - True to stop when the optimum is across the edges
+///
+/// # Returns
+/// * `run` - As for [`levenberg_marquardt`], or `Across` with its
+///   linearization and slide floor
+fn lm_loop(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+    stop_across: bool,
+) -> LmRun {
     let mut run = LmRun {
         x: *x0,
         cost: f64::INFINITY,
@@ -3941,6 +4126,7 @@ pub(crate) fn levenberg_marquardt(
         status: LmStatus::StartFailed,
         active: Vec::new(),
         linearization: None,
+        slide_floor: None,
     };
     if !on_held_side(problem, x0) {
         return run;
@@ -3953,10 +4139,7 @@ pub(crate) fn levenberg_marquardt(
         return run;
     }
     run.cost = start_cost;
-    let tau_max = kept
-        .iter()
-        .map(|&j| abs(problem.taus[j]))
-        .fold(0.0, f64::max);
+    let tau_max = kept_tau_max(problem, kept);
 
     let mut mu = opts.initial_damping;
     let mut nu = 2.0;
@@ -4019,6 +4202,22 @@ pub(crate) fn levenberg_marquardt(
             };
             if passed {
                 run.status = LmStatus::Converged;
+                run.linearization = Some(lin);
+                return run;
+            }
+        }
+
+        // Stop on the edges if the optimum is across them
+        if stop_across
+            && full_rank(&lin)
+            && rows.iter().all(row_on_edge)
+            && let Some(sv) = &solve
+            && let Some((_, held)) = edge_step(&lin, Some(sv), 0.0)
+        {
+            let free: f64 = lin.c.iter().map(|c| c * c).sum();
+            if free - held > tie_margin(run.cost, b.len()) {
+                run.status = LmStatus::Across;
+                run.slide_floor = Some(run.cost - held);
                 run.linearization = Some(lin);
                 return run;
             }
@@ -5032,11 +5231,7 @@ fn residual_rows(problem: &LmProblem, kept: &[usize]) -> usize {
 ///   scales and rows at the result
 /// * `None` - If the result can't be linearized
 fn nearby_edges(problem: &LmProblem, kept: &[usize], run: &LmRun) -> Option<EdgeScan> {
-    let tau_max = kept
-        .iter()
-        .map(|&j| abs(problem.taus[j]))
-        .fold(0.0, f64::max);
-    let steps = difference_steps(&run.x, tau_max);
+    let steps = difference_steps(&run.x, kept_tau_max(problem, kept));
     let rows_b = residual_rows(problem, kept);
     let lin = match run.linearization {
         Some(lin) => lin,
@@ -5111,10 +5306,8 @@ fn across_edge(
 
 /// Whether a run's result replaces the best so far
 ///
-/// By cost, with a tie margin: the variance factor of the best,
-/// s^2 = J/(rows - p), or [`CONVERGENCE_FLOOR`] for a single state, where
-/// there are no degrees of freedom and both sides can fit exactly. Outside
-/// the margin the lower cost wins. Within it the side fit first is kept,
+/// By cost, with the tie margin of the best ([`tie_margin`]). Outside the
+/// margin the lower cost wins. Within it the side fit first is kept,
 /// because the data can't tell the sides apart, unless only the new run
 /// converged.
 ///
@@ -5129,18 +5322,34 @@ pub(crate) fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool 
     if other.status == LmStatus::StartFailed || !other.cost.is_finite() {
         return false;
     }
-    let dof = rows_b.saturating_sub(UNKNOWNS);
-    let margin = if dof == 0 {
-        CONVERGENCE_FLOOR
-    } else {
-        best.cost / dof as f64
-    };
+    let margin = tie_margin(best.cost, rows_b);
     if other.cost < best.cost - margin {
         return true;
     }
     let only_other_converged =
         other.status == LmStatus::Converged && best.status != LmStatus::Converged;
     only_other_converged && other.cost <= best.cost + margin
+}
+
+/// Tie margin between the costs of two runs
+///
+/// The variance factor s^2 = J/(rows - p) at the cost J, or
+/// [`CONVERGENCE_FLOOR`] for a single state, where there are no degrees of
+/// freedom and both sides can fit exactly.
+///
+/// # Arguments
+/// * `cost` - The cost J
+/// * `rows_b` - The number of rows of b, the prior row included
+///
+/// # Returns
+/// * `margin` - The margin
+fn tie_margin(cost: f64, rows_b: usize) -> f64 {
+    let dof = rows_b.saturating_sub(UNKNOWNS);
+    if dof == 0 {
+        CONVERGENCE_FLOOR
+    } else {
+        cost / dof as f64
+    }
 }
 
 /// Fit on both sides of the edges near a result
@@ -5152,6 +5361,14 @@ pub(crate) fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool 
 /// the best run by [`replaces_best`]. A second run's result isn't checked for
 /// further edges, and two edges aren't crossed at once.
 ///
+/// The first run stops early on its edges when the optimum is across them
+/// ([`LmStatus::Across`]), rather than slide along them to their constrained
+/// optimum. The result across stands if it converged and its cost is below
+/// the first run's slide floor by more than the tie margin: the slide is
+/// then predicted to lose. Otherwise the first run resumes from where it
+/// stopped, with its own iteration cap and without stopping early, and the
+/// sides are fit again from its result.
+///
 /// # Arguments
 /// * `problem` - The fixed data of the fit, holding the starting branches
 /// * `kept` - Input indices of the observations in the fit
@@ -5159,17 +5376,72 @@ pub(crate) fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool 
 /// * `opts` - The fit options
 ///
 /// # Returns
-/// * `fit` - The chosen run and the branches it held
+/// * `fit` - The chosen run, the branches it held and the builds of every run
 pub(crate) fn fit_sides(
     problem: &LmProblem,
     kept: &[usize],
     x0: &[f64; UNKNOWNS],
     opts: &FitOptions,
 ) -> SideFit {
-    let first = levenberg_marquardt(problem, kept, x0, opts);
+    let first = lm_loop(problem, kept, x0, opts, true);
+    let Some(floor) = first.slide_floor else {
+        return both_sides(problem, kept, first, opts);
+    };
+    let early = both_sides(problem, kept, first.clone(), opts);
+    if across_stands(
+        &early,
+        &problem.branches,
+        floor,
+        residual_rows(problem, kept),
+    ) {
+        return early;
+    }
+    let resumed = levenberg_marquardt(problem, kept, &first.x, opts);
+    let mut fit = both_sides(problem, kept, resumed, opts);
+    fit.iterations += early.iterations;
+    fit
+}
+
+/// Whether the result across stands after an early stop
+///
+/// It must hold other branches than the first run, have converged, and cost
+/// less than the first run's slide floor by more than the tie margin
+/// ([`tie_margin`]), so the slide along the edges is predicted to lose.
+///
+/// # Arguments
+/// * `early` - The fit from the first run's early stop
+/// * `first` - The branch choices the first run held
+/// * `floor` - The first run's slide floor
+/// * `rows_b` - The number of rows of b, the prior row included
+///
+/// # Returns
+/// * `stands` - True if the first run needn't resume
+fn across_stands(early: &SideFit, first: &Branches, floor: f64, rows_b: usize) -> bool {
+    early.branches != *first
+        && early.run.status == LmStatus::Converged
+        && early.run.cost < floor - tie_margin(floor, rows_b)
+}
+
+/// Runs across the edges near a first run's result
+///
+/// The body of [`fit_sides`] after its first run: the runs across each
+/// nearby edge, nearest first, and the best of them and the first run by
+/// [`replaces_best`].
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the first run's branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `first` - The first run
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `fit` - The chosen run, the branches it held and the builds of every
+///   run, the first included
+fn both_sides(problem: &LmProblem, kept: &[usize], first: LmRun, opts: &FitOptions) -> SideFit {
     let mut best = SideFit {
         run: first.clone(),
         branches: problem.branches,
+        iterations: first.iterations,
     };
     if first.status == LmStatus::StartFailed {
         return best;
@@ -5185,8 +5457,10 @@ pub(crate) fn fit_sides(
         };
         let other = held_to(problem, branches);
         let run = levenberg_marquardt(&other, kept, &start, opts);
+        best.iterations += run.iterations;
         if replaces_best(&best.run, &run, scan.rows) {
-            best = SideFit { run, branches };
+            best.run = run;
+            best.branches = branches;
         }
     }
     best
@@ -5212,6 +5486,299 @@ fn held_to<'a>(problem: &LmProblem<'a>, branches: Branches) -> LmProblem<'a> {
         bstar_width: problem.bstar_width,
         wgs: problem.wgs,
     }
+}
+
+/// Finish a fit at its solution
+///
+/// Algorithm step 7 of the fit plan, except the status: the covariance and
+/// rank test ([`fit_covariance`]), the output element set
+/// ([`output_element_set`]), the returned propagator, and every residual and
+/// RMS value from that propagator. `rejected` is empty and `iterations` is 0;
+/// the caller fills them in.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the solution's branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `x` - The solution
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `result` - The result at `x`
+///
+/// # Errors
+/// * [`FitError::Underdetermined`] - If the covariance can't be computed
+/// * [`FitError::Sgp4`] - If SGP4 rejects the output elements or can't
+///   propagate them to an observation time
+fn finish(
+    problem: &LmProblem,
+    kept: &[usize],
+    x: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> Result<FitResult, FitError> {
+    let (covariance, variance_factor) = fit_covariance(problem, kept, x)?;
+    let gp = output_element_set(problem, x, opts);
+    let sgp4 = init_sgp4(&gp, Some(&problem.wgs)).map_err(FitError::Sgp4)?;
+    let residuals = problem
+        .observations
+        .iter()
+        .map(|obs| fit_residual(&sgp4, obs))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Unweighted RMS values over the kept observations
+    let position_sq: f64 = kept
+        .iter()
+        .map(|&j| dot(&residuals[j].position, &residuals[j].position))
+        .sum();
+    let velocities: Vec<f64> = kept
+        .iter()
+        .filter_map(|&j| residuals[j].velocity.map(|v| dot(&v, &v)))
+        .collect();
+    let rms_velocity = (!velocities.is_empty())
+        .then(|| sqrt(velocities.iter().sum::<f64>() / velocities.len() as f64));
+    Ok(FitResult {
+        sgp4,
+        rms_position: sqrt(position_sq / kept.len() as f64),
+        rms_velocity,
+        residuals,
+        rejected: Vec::new(),
+        covariance,
+        retrograde_factor: problem.retrograde_factor,
+        variance_factor,
+        iterations: 0,
+    })
+}
+
+/// Covariance of the unknowns at a solution
+///
+/// Algorithm steps 7.1 to 7.3 and equation 8 of the fit plan, from a fresh
+/// Jacobian at the solution with the held branches forced. The rank test is
+/// the one of the LM loop ([`full_rank`]). sigma_0^2 = J/(rows - p), with the
+/// prior row counted; the returned covariance is
+/// C = (H^T*W*H/s^2 + e_B*e_B^T/sigma_B^2)^-1, s^2 = max(sigma_0^2, s^2_floor),
+/// from a second factorization of A with its data rows divided by s, so the
+/// data's information is scaled and the prior's isn't. With no degrees of
+/// freedom (a single state) it is P, unscaled.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the solution's branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `x` - The solution
+///
+/// # Returns
+/// * `(covariance, variance_factor)` - C, and sigma_0^2 (`None` with no
+///   degrees of freedom)
+///
+/// # Errors
+/// * [`FitError::Underdetermined`] - If the Jacobian can't be built or either
+///   factorization fails the rank test
+pub(crate) fn fit_covariance(
+    problem: &LmProblem,
+    kept: &[usize],
+    x: &[f64; UNKNOWNS],
+) -> Result<([[f64; UNKNOWNS]; UNKNOWNS], Option<f64>), FitError> {
+    let b = whitened_residuals(problem, kept, x).ok_or(FitError::Underdetermined)?;
+    let steps = difference_steps(x, kept_tau_max(problem, kept));
+    let a = jacobian(problem, kept, x, &b, &steps).ok_or(FitError::Underdetermined)?;
+    let mut scaled = a.clone();
+    let lin = linearize(&mut scaled, &b);
+    if !full_rank(&lin) {
+        return Err(FitError::Underdetermined);
+    }
+    let dof = b.len() - UNKNOWNS;
+    if dof == 0 {
+        return Ok((inverse_information(&lin), None));
+    }
+    let variance = sum_of_squares(&b) / dof as f64;
+    let s = sqrt(variance.max(CONVERGENCE_FLOOR));
+
+    // Divide the data rows, not the prior row, by s
+    let prior = b.len() - 1;
+    let mut a_data = a;
+    let mut b_data = b;
+    for (row, value) in a_data[..prior].iter_mut().zip(&mut b_data[..prior]) {
+        for entry in row.iter_mut() {
+            *entry /= s;
+        }
+        *value /= s;
+    }
+    let lin_data = linearize(&mut a_data, &b_data);
+    if !full_rank(&lin_data) {
+        return Err(FitError::Underdetermined);
+    }
+    Ok((inverse_information(&lin_data), Some(variance)))
+}
+
+/// Inverse of the information matrix from a linearization
+///
+/// (A^T*A)^-1 = D^-1*V*S^-2*V^T*D^-1, from the SVD of the column-scaled
+/// triangle (equation 8 of the fit plan).
+///
+/// # Arguments
+/// * `lin` - The linearization, of full rank
+///
+/// # Returns
+/// * `p` - The inverse, in the units of the unknowns
+fn inverse_information(lin: &Linearization) -> [[f64; UNKNOWNS]; UNKNOWNS] {
+    let v = &lin.svd.v;
+    let sigma = &lin.svd.sigma;
+    core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            let sum: f64 = (0..UNKNOWNS)
+                .map(|k| v[i][k] * v[j][k] / (sigma[k] * sigma[k]))
+                .sum();
+            sum / (lin.scale[i] * lin.scale[j])
+        })
+    })
+}
+
+/// Output element set at a solution
+///
+/// Algorithm steps 7.4 and 7.5 of the fit plan: the classical elements
+/// (equation 9) and B* at the fit epoch; ndot/2 and nddot/6 from the initial
+/// GP set, or 0; each metadata field from `opts.metadata`, else the initial
+/// GP set, else the default (empty name and designator, catalog number 0,
+/// classification `U`, element set and rev numbers 0). A rev number from the
+/// initial GP set is carried to the fit epoch ([`advanced_rev_number`]); one
+/// from `opts.metadata` is used as given. The ephemeris type is 0 and the
+/// TLE checksum flag is `None`.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `x` - The solution
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `gp` - The element set
+pub(crate) fn output_element_set(
+    problem: &LmProblem,
+    x: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> GenPerturbElementSet {
+    let elements = vector_elements(&core::array::from_fn(|k| x[k]));
+    let mut gp = element_set(
+        &elements,
+        problem.retrograde_factor,
+        x[BSTAR_INDEX],
+        &problem.epoch,
+    );
+    let initial = opts.initial_guess.as_ref();
+    let meta = &opts.metadata;
+    gp.first_derivative_of_mean_motion = initial.map_or(0.0, |g| g.first_derivative_of_mean_motion);
+    gp.second_derivative_of_mean_motion =
+        initial.map_or(0.0, |g| g.second_derivative_of_mean_motion);
+    gp.common_name = meta
+        .name
+        .clone()
+        .or_else(|| initial.map(|g| g.common_name.clone()))
+        .unwrap_or_default();
+    gp.satellite_catalog_number = meta
+        .catalog_number
+        .or(initial.map(|g| g.satellite_catalog_number))
+        .unwrap_or(0);
+    gp.international_designator = meta
+        .intl_designator
+        .clone()
+        .or_else(|| initial.map(|g| g.international_designator.clone()))
+        .unwrap_or_default();
+    gp.classification = meta
+        .classification
+        .or(initial.map(|g| g.classification))
+        .unwrap_or('U');
+    gp.element_set_number = meta
+        .element_set_number
+        .or(initial.map(|g| g.element_set_number))
+        .unwrap_or(0);
+    gp.revolution_number_at_epoch = meta
+        .rev_number
+        .or_else(|| initial.map(|g| advanced_rev_number(g, &gp)))
+        .unwrap_or(0);
+    gp.ephemeris_type = 0;
+    gp.tle_checksum_valid = None;
+    gp
+}
+
+/// Rev number of an element set carried to another epoch
+///
+/// Equation 10 of the fit plan: with u = w + M the mean argument of latitude
+/// of each set in [0, 2*pi), k = round((n_bar*dt - (u1 - u0))/(2*pi))
+/// ascending-node passages between the epochs, forward or back, where n_bar
+/// is the mean of the two mean motions and dt the time from the first epoch
+/// to the second. Rounding needs n_bar*dt to within pi of the phase
+/// travelled.
+///
+/// # Arguments
+/// * `from` - The element set whose rev number is carried
+/// * `to` - The element set at the new epoch
+///
+/// # Returns
+/// * `rev` - The rev number at `to`'s epoch; `from`'s if either epoch can't
+///   be converted to a Julian date
+pub(crate) fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -> i64 {
+    let (Ok(jd0), Ok(jd1)) = (utc2jday(&from.epoch_datetime), utc2jday(&to.epoch_datetime)) else {
+        return from.revolution_number_at_epoch;
+    };
+    let dt = minutes_since_epoch(jd0, jd1);
+    let rad_per_min = 2.0 * PI / MINUTES_PER_DAY;
+    let n_bar = 0.5 * (from.mean_motion + to.mean_motion) * rad_per_min;
+    let u = |gp: &GenPerturbElementSet| {
+        rem_euclid(deg2rad(gp.argument_of_perigee + gp.mean_anomaly), 2.0 * PI)
+    };
+    let k = round((n_bar * dt - (u(to) - u(from))) / (2.0 * PI));
+    from.revolution_number_at_epoch + k as i64
+}
+
+/// Residual of one observation against the fitted propagator
+///
+/// Algorithm step 7.6 of the fit plan: observed minus computed in TEME, and
+/// rotated into the RIC axes of the fitted state, R = r/|r|,
+/// C = (r x v)/|r x v|, I = C x R.
+///
+/// # Arguments
+/// * `sgp4` - The fitted propagator
+/// * `obs` - The observation
+///
+/// # Returns
+/// * `residual` - The residual
+///
+/// # Errors
+/// * [`FitError::Sgp4`] - If SGP4 can't propagate to the observation time
+fn fit_residual(sgp4: &Sgp4, obs: &CheckedObservation) -> Result<FitResidual, FitError> {
+    let state = sgp4_prop_datetime(sgp4, &obs.datetime).map_err(FitError::Sgp4)?;
+    let (r, v) = (&state.position, &state.velocity);
+    let radial = unit(r);
+    let cross_track = unit(&cross(r, v));
+    let in_track = cross(&cross_track, &radial);
+    let ric = |d: &[f64; 3]| [dot(d, &radial), dot(d, &in_track), dot(d, &cross_track)];
+    let (position, velocity) = match &obs.measurement {
+        CheckedMeasurement::State {
+            position, velocity, ..
+        } => {
+            let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - v[k]);
+            (*position, Some(dv))
+        }
+        CheckedMeasurement::Position { position, .. } => (*position, None),
+    };
+    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - r[k]);
+    Ok(FitResidual {
+        position: dr,
+        velocity,
+        position_ric: ric(&dr),
+        velocity_ric: velocity.map(|dv| ric(&dv)),
+    })
+}
+
+/// Largest |tau_j| over the kept observations
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+///
+/// # Returns
+/// * `tau_max` - The largest time from the epoch \[min\]
+fn kept_tau_max(problem: &LmProblem, kept: &[usize]) -> f64 {
+    kept.iter()
+        .map(|&j| abs(problem.taus[j]))
+        .fold(0.0, f64::max)
 }
 
 /// Dot product of two vectors of unknowns
@@ -5322,6 +5889,18 @@ fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
 /// * `n` - The norm
 fn norm(a: &[f64; 3]) -> f64 {
     sqrt(dot(a, a))
+}
+
+/// Unit vector along a vector
+///
+/// # Arguments
+/// * `a` - The vector, nonzero
+///
+/// # Returns
+/// * `u` - a/|a|
+fn unit(a: &[f64; 3]) -> [f64; 3] {
+    let length = norm(a);
+    core::array::from_fn(|k| a[k] / length)
 }
 
 // ----------
@@ -9590,6 +10169,86 @@ mod tests {
         assert_eq!(run.iterations, 0);
     }
 
+    /// The result across stands only if it is clearly below the slide floor
+    ///
+    /// It must hold other branches, have converged and cost less than the
+    /// floor by more than the floor's tie margin; otherwise the first run
+    /// resumes.
+    ///
+    /// # Panics
+    /// * If the rule is wrong
+    #[test]
+    fn test_across_stands() {
+        let first = Branches {
+            c3_terms: false,
+            ..Branches::default()
+        };
+        let across = Branches {
+            c3_terms: true,
+            ..Branches::default()
+        };
+        let fit = |cost: f64, status: LmStatus, branches: Branches| SideFit {
+            run: LmRun {
+                x: [0.0; UNKNOWNS],
+                cost,
+                iterations: 1,
+                status,
+                active: Vec::new(),
+                linearization: None,
+                slide_floor: None,
+            },
+            branches,
+            iterations: 1,
+        };
+        // 107 rows: 100 degrees of freedom, margin 1.0 at a floor of 100
+        let stands = |f: &SideFit| across_stands(f, &first, 100.0, 107);
+        assert!(stands(&fit(98.9, LmStatus::Converged, across)));
+        assert!(!stands(&fit(99.1, LmStatus::Converged, across)));
+        assert!(!stands(&fit(50.0, LmStatus::IterationLimit, across)));
+        assert!(!stands(&fit(50.0, LmStatus::Converged, first)));
+    }
+
+    /// The first run stops on the C3 edge when the optimum is across it
+    ///
+    /// A noisy 3-day ISS fit whose start lies inside e = 1e-4, which took 24
+    /// builds sliding along the edge: the run stops on the edge within 10
+    /// builds, below its slide floor's reach of the result across, and the
+    /// fit across converges in 12 builds in all. Resumed, the first run
+    /// ends above the result across.
+    ///
+    /// # Panics
+    /// * If the run doesn't stop early or the fit picks the wrong side
+    #[test]
+    fn test_fit_slide_stops_across() {
+        let t = truth(2);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&noisy_states(&t, 24), &opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        assert!(!setup.guess.branches.c3_terms, "start inside e = 1e-4");
+
+        let first = lm_loop(&problem, &kept, &x0, &opts, true);
+        assert_eq!(first.status, LmStatus::Across);
+        assert!(first.iterations <= 10, "{}", first.iterations);
+        assert!(!first.active.is_empty());
+        let floor = first.slide_floor.expect("slide floor");
+        assert!(floor < first.cost);
+
+        let fit = fit_sides(&problem, &kept, &x0, &opts);
+        assert_eq!(fit.run.status, LmStatus::Converged);
+        assert!(fit.branches.c3_terms);
+        assert!(fit.iterations <= 12, "{}", fit.iterations);
+        let rows_b = residual_rows(&problem, &kept);
+        assert!(fit.run.cost < floor - tie_margin(floor, rows_b));
+
+        let resumed = levenberg_marquardt(&problem, &kept, &first.x, &opts);
+        assert!(resumed.cost > fit.run.cost + tie_margin(fit.run.cost, rows_b));
+    }
+
     /// The near-tie rule keeps the side fit first, with two exceptions
     ///
     /// With degrees of freedom the margin is the variance factor of the best.
@@ -9607,6 +10266,7 @@ mod tests {
             status,
             active: Vec::new(),
             linearization: None,
+            slide_floor: None,
         };
         // 107 rows: 100 degrees of freedom, variance factor 1.0 at J = 100
         let best = run(100.0, LmStatus::Converged);
@@ -9806,6 +10466,200 @@ mod tests {
         assert_eq!(column, forced);
     }
 
+    /// The step tests fail on a cost that isn't finite
+    ///
+    /// A step that passes both tests at a finite cost fails them at an
+    /// infinite or NaN cost, since inf <= inf would pass.
+    ///
+    /// # Panics
+    /// * If a test passes at a cost that isn't finite
+    #[test]
+    fn test_step_tests_infinite_cost() {
+        let mut a: Vec<[f64; UNKNOWNS]> = (0..UNKNOWNS + 3)
+            .map(|i| core::array::from_fn(|k| if i == k { 1.0 } else { 0.0 }))
+            .collect();
+        let mut b = alloc::vec![0.0; UNKNOWNS + 3];
+        b[0] = 1e-4;
+        b[UNKNOWNS] = 10.0;
+        let lin = linearize(&mut a, &b);
+        let row = EdgeRow {
+            gradient: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            value: 1e-6,
+            target: 1e-6,
+        };
+        let solve = edge_solve(&lin, &[row]).expect("one edge");
+        assert!(step_converged(&lin, 100.0, b.len(), 1e-3));
+        assert!(tangent_converged(&solve, &[row], 100.0, b.len(), 1e-3));
+        for cost in [f64::INFINITY, f64::NAN] {
+            assert!(!step_converged(&lin, cost, b.len(), 1e-3), "{cost}");
+            assert!(
+                !tangent_converged(&solve, &[row], cost, b.len(), 1e-3),
+                "{cost}"
+            );
+        }
+    }
+
+    /// A point too close to an active edge is moved back to its target
+    ///
+    /// Closer than a quarter of the target on the run's side, beyond the
+    /// edge, or NaN is too close; within the hold band isn't. A point placed
+    /// at a tenth of the C3 edge's target is moved into the hold band, on the
+    /// held side, with its residuals.
+    ///
+    /// # Panics
+    /// * If a point is misjudged or isn't restored
+    #[test]
+    fn test_restore_offsets() {
+        let row = |value: f64| EdgeRow {
+            gradient: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            value,
+            target: 1e-6,
+        };
+        let held = [ActiveEdge {
+            edge: Edge::C3,
+            side: 1.0,
+        }];
+        assert!(too_close(&[row(0.1e-6)], &held));
+        assert!(too_close(&[row(-0.5e-6)], &held));
+        assert!(too_close(&[row(f64::NAN)], &held));
+        assert!(!too_close(&[row(0.5e-6)], &held));
+        assert!(!too_close(&[row(1.5e-6)], &held));
+
+        let (setup, x, lin, steps, held) = near_c3();
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let here = natural_propagator(&problem, &x).expect("initializes");
+        let rows = edge_rows(&problem, &here, &x, &steps, &lin.scale, &[held]).expect("rows");
+
+        // Place the point at a tenth of the target
+        let tenth: Vec<EdgeRow> = rows
+            .iter()
+            .map(|r| EdgeRow {
+                target: 0.1 * r.target,
+                ..*r
+            })
+            .collect();
+        let close = pull_onto_edges(&problem, x, &tenth, &[held], &lin.scale).expect("placed");
+        let at_close = natural_propagator(&problem, &close).expect("initializes");
+        let steps_close = difference_steps(&close, max_tau(&problem));
+        let rows_close = edge_rows(
+            &problem,
+            &at_close,
+            &close,
+            &steps_close,
+            &lin.scale,
+            &[held],
+        )
+        .expect("rows");
+        assert!(too_close(&rows_close, &[held]));
+
+        let (moved, b) = restore_offsets(&problem, &kept, &close, &rows_close, &[held], &lin.scale)
+            .expect("restored");
+        assert!(on_held_side(&problem, &moved));
+        let there = natural_propagator(&problem, &moved).expect("initializes");
+        let g = edge_value(&there, Edge::C3);
+        assert!(in_hold_band(g, held.side, rows_close[0].target), "{g:e}");
+        assert_eq!(Some(b), whitened_residuals(&problem, &kept, &moved));
+    }
+
+    /// The damping limit keeps the start and its linearization
+    ///
+    /// A stale guess half a rev/day off 3 days of ISS data, with
+    /// `max_damping` just above `initial_damping`: the first damped step is
+    /// rejected, the damping passes its limit, and the run stops after one
+    /// build at the start, with the linearization there. `fit_gp` returns
+    /// `NotConverged` with the bad fit filled in.
+    ///
+    /// # Panics
+    /// * If the run doesn't stop on the damping limit at the start
+    #[test]
+    fn test_lm_damping_limit() {
+        let t = truth(2);
+        let mut burned = t.gp.clone();
+        burned.mean_motion += 0.5;
+        let after = init_sgp4(&burned, None).expect("initializes");
+        let obs = observe_every(&after, TRUTH_DAY, 30.0, 145, true);
+        let mut opts = epoch_opts(TRUTH_DAY);
+        opts.initial_guess = Some(t.gp.clone());
+        opts.max_damping = 1.5 * opts.initial_damping;
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let start_cost = sum_of_squares(&whitened_residuals(&problem, &kept, &x0).unwrap());
+        let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
+        assert_eq!(run.status, LmStatus::DampingLimit);
+        assert_eq!(run.iterations, 1);
+        assert_eq!(run.x, x0);
+        assert_eq!(run.cost, start_cost);
+        assert!(run.linearization.is_some());
+
+        match fit_gp(&obs, &opts) {
+            Err(FitError::NotConverged(result)) => {
+                assert!(result.iterations >= 1);
+                assert!(result.rms_position > 100.0, "{}", result.rms_position);
+            }
+            Ok(result) => panic!("converged, RMS {} km", result.rms_position),
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+
+    /// A single state fits across an edge
+    ///
+    /// One state 6 hours after the epoch of an orbit just inside the 225-minute
+    /// deep-space gate, with an initial guess just outside it: the first run
+    /// holds the near-Earth branches and ends short of the state, and the run
+    /// across, with no degrees of freedom and so the s^2_floor margin, wins
+    /// and fits the state. `fit_gp` returns the deep-space fit.
+    ///
+    /// # Panics
+    /// * If the fit stays on the starting side or misses the state
+    #[test]
+    fn test_single_state_across_edge() {
+        let base = GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 6.4,
+            eccentricity: 0.1,
+            inclination: 30.0,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 90.0,
+            mean_anomaly: 0.0,
+            bstar: 1e-4,
+            classification: 'U',
+            ..Default::default()
+        };
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let (deep, near) = gate(&base, n_set, |s| s.deep_space, 6.3, 6.5);
+        let truth_gp = with_value(&base, n_set, deep * (1.0 - 1e-6));
+        let t = init_sgp4(&truth_gp, None).expect("initializes");
+        assert!(t.deep_space);
+        let obs = [observe(&t, TRUTH_DAY + 0.25, true)];
+        let opts = FitOptions {
+            initial_guess: Some(with_value(&base, n_set, near * (1.0 + 1e-6))),
+            bstar_prior_center: Some(truth_gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&obs, &opts);
+        assert!(!setup.guess.branches.deep_space, "start across the gate");
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        assert_eq!(residual_rows(&problem, &kept), UNKNOWNS);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+
+        let first = levenberg_marquardt(&problem, &kept, &x0, &opts);
+        assert!(on_held_side(&problem, &first.x));
+        assert!(first.cost > CONVERGENCE_FLOOR, "{}", first.cost);
+        let fit = fit_sides(&problem, &kept, &x0, &opts);
+        assert_eq!(fit.run.status, LmStatus::Converged);
+        assert!(fit.branches.deep_space);
+        assert!(fit.run.cost < first.cost - CONVERGENCE_FLOOR);
+
+        let result = fit_gp(&obs, &opts).expect("fits");
+        assert!(result.sgp4.deep_space);
+        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        assert_eq!(result.variance_factor, None);
+    }
+
     /// A starting point SGP4 can't evaluate ends the run at once
     ///
     /// # Panics
@@ -9849,5 +10703,1092 @@ mod tests {
         assert_eq!(run.status, LmStatus::IterationLimit);
         assert_eq!(run.iterations, 1);
         assert!(run.cost < 1e-3 * start_cost, "{} vs {start_cost}", run.cost);
+    }
+
+    /// Full state of a TLE at minutes from its epoch
+    ///
+    /// The time comes from the epoch field of line 1, so it is exact on the
+    /// TLE grid at the epoch.
+    ///
+    /// # Arguments
+    /// * `case` - Index into [`OREKIT_TLES`]
+    /// * `minutes` - Minutes from the TLE epoch
+    ///
+    /// # Returns
+    /// * `(tle, obs)` - The TLE's propagator and the noise-free state
+    ///
+    /// # Panics
+    /// * If the TLE doesn't parse or SGP4 fails
+    fn tle_state(case: usize, minutes: f64) -> (Sgp4, FitObservation) {
+        let (line1, line2) = OREKIT_TLES[case];
+        let tle = crate::gp::from_tle_lines(line1, line2, None).expect("valid TLE");
+        let year: i32 = line1[18..20].parse().expect("year");
+        let doy: f64 = line1[20..32].parse().expect("day of year");
+        let year = if year < 57 { 2000 + year } else { 1900 + year };
+        let datetime = if minutes == 0.0 {
+            tle.gp.epoch_datetime
+        } else {
+            crate::time::dayofyr2utc(year, doy + minutes / MINUTES_PER_DAY).expect("valid time")
+        };
+        let state = sgp4_prop_datetime(&tle, &datetime).expect("propagates");
+        let obs = new_fit_observation(
+            datetime,
+            FitMeasurement::State {
+                frame: CoordinateFrame::TEME,
+                position: state.position,
+                velocity: state.velocity,
+                noise: None,
+            },
+        );
+        (tle, obs)
+    }
+
+    /// Metadata copied from an element set
+    ///
+    /// # Arguments
+    /// * `gp` - The element set
+    ///
+    /// # Returns
+    /// * `metadata` - Every field set from `gp`
+    fn metadata_of(gp: &GenPerturbElementSet) -> GpMetadata {
+        GpMetadata {
+            name: Some(gp.common_name.clone()),
+            catalog_number: Some(gp.satellite_catalog_number),
+            intl_designator: Some(gp.international_designator.clone()),
+            classification: Some(gp.classification),
+            element_set_number: Some(gp.element_set_number),
+            rev_number: Some(gp.revolution_number_at_epoch),
+        }
+    }
+
+    /// Orekit cases O1 and O2: the elements come back from a single state
+    ///
+    /// The TEME state at each TLE epoch, with no initial GP set, gives back
+    /// n, e, i, the node, the argument of perigee and the mean anomaly within
+    /// Orekit's fixed-point tolerances. B* is 0 without a prior center, since
+    /// the state at the epoch doesn't depend on it, and exactly the center
+    /// with one.
+    ///
+    /// # Panics
+    /// * If an element is off by more than the tolerance, or B* isn't as set
+    #[test]
+    fn test_fit_orekit_elements() {
+        for (case, tol) in [(0, 5.2e-9), (1, 9.2e-8)] {
+            let (tle, obs) = tle_state(case, 0.0);
+            for center in [None, Some(tle.gp.bstar)] {
+                let opts = FitOptions {
+                    bstar_prior_center: center,
+                    ..FitOptions::default()
+                };
+                let result = fit_gp(&[obs], &opts).expect("fits");
+                let (g, t) = (&result.sgp4.gp, &tle.gp);
+                for (name, fit, want) in [
+                    ("n", g.mean_motion, t.mean_motion),
+                    ("e", g.eccentricity, t.eccentricity),
+                    ("i", g.inclination, t.inclination),
+                    (
+                        "node",
+                        g.right_ascension_of_ascending_node,
+                        t.right_ascension_of_ascending_node,
+                    ),
+                    ("argp", g.argument_of_perigee, t.argument_of_perigee),
+                    ("M", g.mean_anomaly, t.mean_anomaly),
+                ] {
+                    let rel = abs(fit - want) / abs(want);
+                    assert!(rel <= tol, "O{} {name}: {rel:e}", case + 1);
+                }
+                assert_eq!(g.bstar, center.unwrap_or(0.0), "O{}", case + 1);
+                assert_eq!(result.variance_factor, None);
+            }
+        }
+    }
+
+    /// Orekit cases O1, O3, O4 and O5: the TLE text comes back
+    ///
+    /// The state at each TLE epoch, with the TLE's B* as the prior center (O5
+    /// with default options, the hard case), its metadata in `metadata`, and
+    /// ndot and nddot copied on, writes the same TLE text as the parsed TLE.
+    /// O1, whose zero fields the writer formats as the original does, gives
+    /// back both lines character for character.
+    ///
+    /// # Panics
+    /// * If a fit fails or its text differs
+    #[test]
+    fn test_fit_orekit_text() {
+        for case in [0, 2, 3, 4] {
+            let (tle, obs) = tle_state(case, 0.0);
+            let mut opts = FitOptions::default();
+            if case != 4 {
+                opts.bstar_prior_center = Some(tle.gp.bstar);
+            }
+            opts.metadata = metadata_of(&tle.gp);
+            let result = fit_gp(&[obs], &opts).expect("fits");
+            let mut fitted = result.sgp4;
+            fitted.gp.first_derivative_of_mean_motion = tle.gp.first_derivative_of_mean_motion;
+            fitted.gp.second_derivative_of_mean_motion = tle.gp.second_derivative_of_mean_motion;
+            let text = crate::gp::to_tle_string(&[fitted]).expect("writes");
+            let want = crate::gp::to_tle_string(&[tle]).expect("writes");
+            assert_eq!(text, want, "O{}", case + 1);
+            if case == 0 {
+                let (line1, line2) = OREKIT_TLES[0];
+                assert!(text.contains(line1) && text.contains(line2), "{text}");
+            }
+        }
+    }
+
+    /// Metadata comes from the initial GP set unless `metadata` sets it
+    ///
+    /// The ISS state at its TLE epoch with the TLE as the initial GP set
+    /// carries its name, catalog number, classification, designator,
+    /// element set number and rev number exactly; a catalog number and name
+    /// set in `metadata` override those, and the rest still come from the
+    /// initial GP set. With neither, the defaults apply.
+    ///
+    /// # Panics
+    /// * If a field doesn't come from the right place
+    #[test]
+    fn test_fit_metadata() {
+        let (tle, obs) = tle_state(2, 0.0);
+        let mut initial = tle.gp.clone();
+        initial.common_name = String::from("ISS (ZARYA)");
+        initial.classification = 'C';
+        let mut opts = FitOptions {
+            initial_guess: Some(initial.clone()),
+            ..FitOptions::default()
+        };
+        let gp = fit_gp(&[obs], &opts).expect("fits").sgp4.gp;
+        assert_eq!(gp.common_name, initial.common_name);
+        assert_eq!(
+            gp.satellite_catalog_number,
+            initial.satellite_catalog_number
+        );
+        assert_eq!(gp.classification, 'C');
+        assert_eq!(
+            gp.international_designator,
+            initial.international_designator
+        );
+        assert_eq!(gp.element_set_number, initial.element_set_number);
+        assert_eq!(
+            gp.revolution_number_at_epoch,
+            initial.revolution_number_at_epoch
+        );
+        assert_eq!(
+            gp.first_derivative_of_mean_motion,
+            initial.first_derivative_of_mean_motion
+        );
+        assert_eq!(gp.ephemeris_type, 0);
+        assert_eq!(gp.tle_checksum_valid, None);
+
+        opts.metadata.catalog_number = Some(99999);
+        opts.metadata.name = Some(String::from("OTHER"));
+        let gp = fit_gp(&[obs], &opts).expect("fits").sgp4.gp;
+        assert_eq!(gp.satellite_catalog_number, 99999);
+        assert_eq!(gp.common_name, "OTHER");
+        assert_eq!(
+            gp.international_designator,
+            initial.international_designator
+        );
+
+        let gp = fit_gp(&[obs], &FitOptions::default())
+            .expect("fits")
+            .sgp4
+            .gp;
+        assert_eq!(gp.common_name, "");
+        assert_eq!(gp.satellite_catalog_number, 0);
+        assert_eq!(gp.classification, 'U');
+        assert_eq!(gp.international_designator, "");
+        assert_eq!(gp.element_set_number, 0);
+        assert_eq!(gp.revolution_number_at_epoch, 0);
+        assert_eq!(gp.first_derivative_of_mean_motion, 0.0);
+    }
+
+    /// The rev number follows the ascending-node passages to the fit epoch
+    ///
+    /// With the ISS TLE as the initial GP set, a state one period after or
+    /// before its epoch moves the rev number by one either way; a fit epoch a
+    /// minute after the next ascending node counts that passage, and one a
+    /// minute before doesn't. A rev number set in `metadata` is used as
+    /// given.
+    ///
+    /// # Panics
+    /// * If a rev number is off
+    #[test]
+    fn test_fit_rev_number() {
+        let (tle, _) = tle_state(2, 0.0);
+        let rev0 = tle.gp.revolution_number_at_epoch;
+        let period = MINUTES_PER_DAY / tle.gp.mean_motion;
+        let u0 = rem_euclid(tle.gp.argument_of_perigee + tle.gp.mean_anomaly, 360.0);
+        let to_node = (360.0 - u0) / 360.0 * period;
+        for (minutes, want) in [
+            (period, rev0 + 1),
+            (-period, rev0 - 1),
+            (to_node + 1.0, rev0 + 1),
+            (to_node - 1.0, rev0),
+        ] {
+            let (_, obs) = tle_state(2, minutes);
+            let opts = FitOptions {
+                initial_guess: Some(tle.gp.clone()),
+                ..FitOptions::default()
+            };
+            let gp = fit_gp(&[obs], &opts).expect("fits").sgp4.gp;
+            assert_eq!(gp.revolution_number_at_epoch, want, "{minutes} min");
+        }
+        let (_, obs) = tle_state(2, period);
+        let mut opts = FitOptions {
+            initial_guess: Some(tle.gp.clone()),
+            ..FitOptions::default()
+        };
+        opts.metadata.rev_number = Some(42);
+        let gp = fit_gp(&[obs], &opts).expect("fits").sgp4.gp;
+        assert_eq!(gp.revolution_number_at_epoch, 42);
+    }
+
+    /// A stale initial GP set is still the start, and the bad fit shows
+    ///
+    /// Three days of states from the ISS after a burn of 0.5 rev/day in n,
+    /// with the pre-burn TLE as the initial GP set: the fit starts there and
+    /// ends `NotConverged` with a large RMS and variance factor. Started from
+    /// the data, the same fit converges.
+    ///
+    /// # Panics
+    /// * If the stale fit is reported as converged, or the fit from the data
+    ///   isn't
+    #[test]
+    fn test_fit_stale_guess() {
+        let t = truth(2);
+        let mut burned = t.gp.clone();
+        burned.mean_motion += 0.5;
+        let after = init_sgp4(&burned, None).expect("initializes");
+        let obs = observe_every(&after, TRUTH_DAY, 30.0, 145, true);
+        let mut opts = epoch_opts(TRUTH_DAY);
+        opts.initial_guess = Some(t.gp.clone());
+        match fit_gp(&obs, &opts) {
+            Err(FitError::NotConverged(result)) => {
+                assert!(result.rms_position > 100.0, "{}", result.rms_position);
+                assert!(result.variance_factor.expect("dof") > 1e3);
+            }
+            Ok(result) => panic!("converged, RMS {} km", result.rms_position),
+            Err(err) => panic!("{err:?}"),
+        }
+        opts.initial_guess = None;
+        let result = fit_gp(&obs, &opts).expect("fits from the data");
+        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+    }
+
+    /// Residuals and RMS values come from the returned propagator
+    ///
+    /// Noise-free ISS-like states and positions over a day, one of them moved
+    /// 1 km radially: propagating the returned `sgp4` to each observation
+    /// time and subtracting reproduces every residual exactly; the moved
+    /// observation's residual is about +1 km radial; position-only
+    /// observations have no velocity residual; the RMS values are those of
+    /// the residuals.
+    ///
+    /// # Panics
+    /// * If a residual or RMS value doesn't match
+    #[test]
+    fn test_fit_residuals() {
+        let t = truth(2);
+        let mut obs = observe_every(&t, TRUTH_DAY, 10.0, 145, true);
+        for (k, o) in obs.iter_mut().enumerate() {
+            if k % 3 == 1 {
+                *o = observe(&t, TRUTH_DAY + k as f64 * 10.0 / MINUTES_PER_DAY, false);
+            }
+        }
+        let moved = 40;
+        let state = sgp4_prop_datetime(&t, &obs[moved].datetime).expect("propagates");
+        let radial = unit(&state.position);
+        glitch_position(&mut obs[moved], radial);
+        let opts = FitOptions {
+            outlier_cutoff: None,
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let result = fit_gp(&obs, &opts).expect("fits");
+        assert_eq!(result.residuals.len(), obs.len());
+        let (mut sum_r, mut sum_v, mut count_v) = (0.0, 0.0, 0);
+        for (o, res) in obs.iter().zip(&result.residuals) {
+            let fitted = sgp4_prop_datetime(&result.sgp4, &o.datetime).expect("propagates");
+            match o.measurement {
+                FitMeasurement::State {
+                    position, velocity, ..
+                } => {
+                    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
+                    let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - fitted.velocity[k]);
+                    assert_eq!(res.position, dr);
+                    assert_eq!(res.velocity, Some(dv));
+                    sum_v += dot(&dv, &dv);
+                    count_v += 1;
+                }
+                FitMeasurement::Position { position, .. } => {
+                    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
+                    assert_eq!(res.position, dr);
+                    assert_eq!(res.velocity, None);
+                    assert_eq!(res.velocity_ric, None);
+                }
+            }
+            sum_r += dot(&res.position, &res.position);
+            assert!(abs(norm(&res.position_ric) - norm(&res.position)) < 1e-12);
+        }
+        let ric = result.residuals[moved].position_ric;
+        assert!(abs(ric[0] - 1.0) < 0.05, "{ric:?}");
+        assert!(abs(ric[1]) < 0.05 && abs(ric[2]) < 0.05, "{ric:?}");
+        let rms_r = sqrt(sum_r / obs.len() as f64);
+        let rms_v = sqrt(sum_v / count_v as f64);
+        assert!(abs(result.rms_position - rms_r) <= 1e-14 * rms_r);
+        assert!(abs(result.rms_velocity.expect("states") - rms_v) <= 1e-14 * rms_v);
+        assert!(result.rejected.is_empty());
+    }
+
+    /// A fit that doesn't converge returns its best solution filled in
+    ///
+    /// Capped at one Jacobian build from a start far off in n, the fit
+    /// returns `NotConverged` with every field filled: residuals from its
+    /// own propagator, a covariance and a variance factor.
+    ///
+    /// # Panics
+    /// * If the fit converges, or a field isn't filled
+    #[test]
+    fn test_fit_not_converged() {
+        let t = truth(2);
+        let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
+        let mut start = t.gp.clone();
+        start.mean_motion += 0.05;
+        let opts = FitOptions {
+            initial_guess: Some(start),
+            max_iterations: 1,
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let Err(FitError::NotConverged(result)) = fit_gp(&obs, &opts) else {
+            panic!("expected NotConverged");
+        };
+        // One build per run: the first, and any across an edge near its end
+        assert!(result.iterations >= 1);
+        assert_eq!(result.residuals.len(), obs.len());
+        assert!(result.rejected.is_empty());
+        assert!(result.variance_factor.is_some_and(|v| v > 0.0));
+        for (k, row) in result.covariance.iter().enumerate() {
+            assert!(row[k] > 0.0 && row.iter().all(|v| v.is_finite()));
+        }
+        for (o, res) in obs.iter().zip(&result.residuals) {
+            let fitted = sgp4_prop_datetime(&result.sgp4, &o.datetime).expect("propagates");
+            let FitMeasurement::State { position, .. } = o.measurement else {
+                panic!("states only");
+            };
+            let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
+            assert_eq!(res.position, dr);
+        }
+        assert!(result.rms_position > 1.0);
+    }
+
+    /// The edge cases of the observation count
+    ///
+    /// No observations, 2 positions and 3 positions at one time are too
+    /// few. A single state fits with no variance factor and the unscaled P,
+    /// whose B* variance is the prior's; 3 positions, a state and a
+    /// position, and 2 states at one time fit; 3 positions microseconds apart
+    /// with an initial GP set are underdetermined.
+    ///
+    /// # Panics
+    /// * If an outcome differs from the fit plan's table
+    #[test]
+    fn test_fit_edge_cases() {
+        let t = truth(2);
+        let opts = FitOptions::default();
+        let too_few = |obs: &[FitObservation]| {
+            matches!(fit_gp(obs, &opts), Err(FitError::TooFewObservations))
+        };
+        assert!(too_few(&[]));
+        assert!(too_few(&observe_every(&t, TRUTH_DAY, 5.0, 2, false)));
+        let p = observe(&t, TRUTH_DAY, false);
+        assert!(too_few(&[p, p, p]));
+
+        let s = observe(&t, TRUTH_DAY, true);
+        let single = fit_gp(&[s], &opts).expect("a single state fits");
+        assert_eq!(single.variance_factor, None);
+        let width = opts.bstar_prior_width;
+        assert!(abs(single.covariance[6][6] - width * width) <= 1e-12 * width * width);
+
+        let three = observe_every(&t, TRUTH_DAY, 5.0, 3, false);
+        let fitted = fit_gp(&three, &opts).expect("3 positions fit");
+        assert!(fitted.variance_factor.is_some());
+        assert!(fit_gp(&[s, three[1]], &opts).is_ok());
+        let pair = fit_gp(&[s, s], &opts).expect("2 states at one time fit");
+        assert!(pair.variance_factor.is_some());
+        assert!(pair.covariance[0][0] > 0.0);
+
+        let microsecond = 1e-6 / 86400.0;
+        let close: Vec<FitObservation> = (0..3)
+            .map(|k| observe(&t, TRUTH_DAY + k as f64 * microsecond, false))
+            .collect();
+        let guided = FitOptions {
+            initial_guess: Some(t.gp.clone()),
+            ..FitOptions::default()
+        };
+        assert!(matches!(
+            fit_gp(&close, &guided),
+            Err(FitError::Underdetermined)
+        ));
+    }
+
+    /// The shortest legitimate arc passes the rank test
+    ///
+    /// A single 10-minute LEO pass of positions, one a minute, fits without
+    /// initial GP set, noise-free and with 100 m measurement noise stated.
+    /// Noise-free it recovers the pass to the millimeter.
+    ///
+    /// # Panics
+    /// * If either fit fails
+    #[test]
+    fn test_fit_short_pass() {
+        let t = truth(2);
+        let clean = observe_every(&t, TRUTH_DAY, 1.0, 11, false);
+        let result = fit_gp(&clean, &FitOptions::default()).expect("noise-free pass");
+        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        let mut noisy = clean.clone();
+        let mut rng = 7;
+        for o in noisy.iter_mut() {
+            add_noise(o, 0.1, 0.0, &mut rng);
+            if let FitMeasurement::Position { noise, .. } = &mut o.measurement {
+                *noise = Some(FitPositionNoise::Sigma(0.1));
+            }
+        }
+        let result = fit_gp(&noisy, &FitOptions::default()).expect("noisy pass");
+        assert!(result.rms_position < 0.3, "{}", result.rms_position);
+    }
+
+    /// Inverse of the information matrix at a point, P of equation 8
+    ///
+    /// From a fresh Jacobian at `x` with the noise model the starting guess
+    /// sets, unscaled by the variance factor.
+    ///
+    /// # Arguments
+    /// * `obs` - The observations
+    /// * `opts` - The fit options
+    /// * `x` - The unknowns
+    ///
+    /// # Returns
+    /// * `p` - P at `x`
+    ///
+    /// # Panics
+    /// * If the setup, residuals or Jacobian fail, or the rank test fails
+    fn information_inverse(
+        obs: &[FitObservation],
+        opts: &FitOptions,
+        x: &[f64; UNKNOWNS],
+    ) -> [[f64; UNKNOWNS]; UNKNOWNS] {
+        let setup = lm_setup(obs, opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let b = whitened_residuals(&problem, &kept, x).expect("evaluates");
+        let steps = difference_steps(x, max_tau(&problem));
+        let mut a = jacobian(&problem, &kept, x, &b, &steps).expect("evaluates");
+        let lin = linearize(&mut a, &b);
+        assert!(full_rank(&lin));
+        inverse_information(&lin)
+    }
+
+    /// Whether a symmetric matrix is positive semidefinite, to a tolerance
+    ///
+    /// Scales `m` by the diagonal of `reference` and tries a Cholesky
+    /// factorization of the result plus `tol` times the identity.
+    ///
+    /// # Arguments
+    /// * `m` - The symmetric matrix
+    /// * `reference` - A matrix with a positive diagonal setting the scale
+    /// * `tol` - The tolerance, relative to the scale
+    ///
+    /// # Returns
+    /// * `psd` - True if the shifted, scaled matrix factors
+    fn semidefinite(
+        m: &[[f64; UNKNOWNS]; UNKNOWNS],
+        reference: &[[f64; UNKNOWNS]; UNKNOWNS],
+        tol: f64,
+    ) -> bool {
+        let s: [f64; UNKNOWNS] = core::array::from_fn(|i| 1.0 / sqrt(reference[i][i]));
+        let shifted: [[f64; UNKNOWNS]; UNKNOWNS] = core::array::from_fn(|i| {
+            core::array::from_fn(|j| m[i][j] * s[i] * s[j] + if i == j { tol } else { 0.0 })
+        });
+        crate::linalg::cholesky(&shifted).is_some()
+    }
+
+    /// The B* prior: a tight width holds B* at the center, a loose one doesn't matter
+    ///
+    /// On a noise-free 1-day ISS arc, B* follows the bias formula
+    /// B* = (B*_data/s_m^2 + B*0/s_B^2)/(1/s_m^2 + 1/s_B^2), s_m the data's
+    /// marginal sigma: a width of 1e-6 around a center off the truth gives
+    /// that value, and widths 1e-2 and 1e6 give the same B*. A 6-hour and a
+    /// 1-day GEO fit, noise-free and noisy, keep B* at the center 0 and
+    /// report the prior width as its sigma.
+    ///
+    /// # Panics
+    /// * If B* or its sigma is off
+    #[test]
+    fn test_fit_bstar_prior() {
+        let t = truth(2);
+        let obs = observe_every(&t, TRUTH_DAY - 0.5, 30.0, 49, true);
+        let (x_true, _) = truth_unknowns(&t);
+        let b_true = t.gp.bstar;
+        let center = 1e-4;
+        let loose = FitOptions {
+            bstar_prior_center: Some(center),
+            bstar_prior_width: 1e6,
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let s_m2 = information_inverse(&obs, &loose, &x_true)[6][6];
+        let b_loose = fit_gp(&obs, &loose).expect("fits").sgp4.gp.bstar;
+        let medium = FitOptions {
+            bstar_prior_width: 1e-2,
+            ..loose.clone()
+        };
+        let b_medium = fit_gp(&obs, &medium).expect("fits").sgp4.gp.bstar;
+        let bias = s_m2 / 1e-4 * abs(center - b_true);
+        assert!(
+            abs(b_loose - b_medium) <= 2.0 * bias + 1e-12,
+            "{b_loose:e} {b_medium:e}"
+        );
+        assert!(abs(b_loose - b_true) < 1e-9, "{b_loose:e}");
+
+        let width = 1e-6;
+        let tight = FitOptions {
+            bstar_prior_width: width,
+            ..loose.clone()
+        };
+        let b_tight = fit_gp(&obs, &tight).expect("fits").sgp4.gp.bstar;
+        let w2 = width * width;
+        let want = (b_true / s_m2 + center / w2) / (1.0 / s_m2 + 1.0 / w2);
+        assert!(
+            abs(b_tight - want) <= 0.01 * abs(center - b_true),
+            "{b_tight:e} vs {want:e}"
+        );
+
+        let geo = truth(1);
+        let n_geo = rad_per_min(geo.gp.mean_motion);
+        for days in [0.25, 1.0] {
+            for sigma in [0.0, 1.0] {
+                let count = (days * 48.0) as usize + 1;
+                let mut obs = observe_every(&geo, TRUTH_DAY - days / 2.0, 30.0, count, true);
+                let mut rng = 11;
+                if sigma > 0.0 {
+                    for o in obs.iter_mut() {
+                        add_noise(o, sigma, n_geo / SECONDS_PER_MINUTE * sigma, &mut rng);
+                    }
+                }
+                let result = fit_gp(&obs, &epoch_opts(TRUTH_DAY)).expect("fits");
+                let sd = sqrt(result.covariance[6][6]);
+                assert!(abs(result.sgp4.gp.bstar) < 1e-9, "GEO {days} d");
+                assert!(abs(sd - 1e-2) < 1e-6, "GEO {days} d, sigma {sigma}: {sd:e}");
+            }
+        }
+    }
+
+    /// The two-loop start reaches the source state
+    ///
+    /// A single state 6 hours before the epoch (ISS), and 12 hours before it
+    /// for GEO and a Molniya orbit: the fit goes through the two-loop start
+    /// and reproduces the state.
+    ///
+    /// # Panics
+    /// * If a fit fails or misses the state
+    #[test]
+    fn test_fit_two_loop() {
+        for (t, source) in [
+            (truth(2), TRUTH_DAY - 0.25),
+            (truth(1), TRUTH_DAY - 0.5),
+            (molniya(), TRUTH_DAY - 0.5),
+        ] {
+            let obs = observe(&t, source, true);
+            let result = fit_gp(&[obs], &epoch_opts(TRUTH_DAY)).expect("fits");
+            assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+            assert_eq!(result.variance_factor, None);
+        }
+    }
+
+    /// Mixed sets of states and positions recover the same orbit
+    ///
+    /// Noise-free ISS data every 10 minutes for a day, as all states, all
+    /// positions, alternating, a pseudo-random mix, a block of states at the
+    /// start or the end, and a single state among positions: every fit
+    /// recovers the truth to 1 mm and agrees with the all-states fit, and
+    /// positions have no velocity residual.
+    ///
+    /// # Panics
+    /// * If a fit fails or misses the truth
+    #[test]
+    fn test_fit_bookkeeping() {
+        let t = truth(2);
+        let count = 145;
+        let states = observe_every(&t, TRUTH_DAY - 0.5, 10.0, count, true);
+        let positions = observe_every(&t, TRUTH_DAY - 0.5, 10.0, count, false);
+        let mut rng = 5;
+        let random: Vec<bool> = (0..count).map(|_| gaussian(&mut rng) > 0.0).collect();
+        let patterns: [(&str, &dyn Fn(usize) -> bool); 7] = [
+            ("all states", &|_| true),
+            ("all positions", &|_| false),
+            ("alternating", &|k| k % 2 == 0),
+            ("random", &|k| random[k]),
+            ("states first", &|k| k < 10),
+            ("states last", &|k| k >= count - 10),
+            ("one state", &|k| k == count / 2),
+        ];
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let mut reference: Option<Sgp4> = None;
+        for (name, is_state) in patterns {
+            let obs: Vec<FitObservation> = (0..count)
+                .map(|k| if is_state(k) { states[k] } else { positions[k] })
+                .collect();
+            let result = fit_gp(&obs, &opts).expect(name);
+            assert!(
+                result.rms_position < 1e-6,
+                "{name}: {}",
+                result.rms_position
+            );
+            for (k, res) in result.residuals.iter().enumerate() {
+                assert_eq!(res.velocity.is_some(), is_state(k), "{name}");
+            }
+            match &reference {
+                None => reference = Some(result.sgp4),
+                Some(first) => {
+                    for o in &obs {
+                        let d = distance(&result.sgp4, first, &o.datetime);
+                        assert!(d < 1e-6, "{name}: {d} km from the all-states fit");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Full states add information
+    ///
+    /// With the states of a day of ISS data replaced by positions in nested
+    /// steps, every variance in P grows as states are removed, and
+    /// P_positions - P_mixed is positive semidefinite. With a huge stated
+    /// velocity noise, the states give the position-only P and fit.
+    ///
+    /// # Panics
+    /// * If information is lost by adding states, or huge velocity noise
+    ///   doesn't reduce states to positions
+    #[test]
+    fn test_fit_information() {
+        let t = truth(2);
+        let (x, _) = truth_unknowns(&t);
+        let count = 145;
+        let states = observe_every(&t, TRUTH_DAY - 0.5, 10.0, count, true);
+        let positions = observe_every(&t, TRUTH_DAY - 0.5, 10.0, count, false);
+        let opts = epoch_opts(TRUTH_DAY);
+        let mix = |m: usize| -> Vec<FitObservation> {
+            (0..count)
+                .map(|k| if k % 4 < m { states[k] } else { positions[k] })
+                .collect()
+        };
+        let ps: Vec<[[f64; UNKNOWNS]; UNKNOWNS]> = (0..=4)
+            .map(|m| information_inverse(&mix(m), &opts, &x))
+            .collect();
+        for (m, pair) in ps.windows(2).enumerate() {
+            for (i, (fewer, more)) in pair[0].iter().zip(&pair[1]).enumerate() {
+                assert!(
+                    more[i] <= fewer[i] * (1.0 + 1e-9),
+                    "{} states in 4, entry {i}",
+                    m + 1
+                );
+            }
+        }
+        let diff: [[f64; UNKNOWNS]; UNKNOWNS] =
+            core::array::from_fn(|i| core::array::from_fn(|j| ps[0][i][j] - ps[2][i][j]));
+        assert!(semidefinite(&diff, &ps[0], 1e-9));
+
+        let mut noisy_v = states.clone();
+        for o in noisy_v.iter_mut() {
+            if let FitMeasurement::State { noise, .. } = &mut o.measurement {
+                *noise = Some(FitStateNoise::Sigmas {
+                    position: 0.0,
+                    velocity: 1e6,
+                });
+            }
+        }
+        let p_v = information_inverse(&noisy_v, &opts, &x);
+        for i in 0..UNKNOWNS {
+            assert!(abs(p_v[i][i] / ps[0][i][i] - 1.0) < 1e-6, "entry {i}");
+        }
+        let a = fit_gp(&noisy_v, &opts).expect("fits");
+        let b = fit_gp(&positions, &opts).expect("fits");
+        for o in &positions {
+            assert!(distance(&a.sgp4, &b.sgp4, &o.datetime) < 1e-6);
+        }
+    }
+
+    /// Equivalent noise forms give the same fit
+    ///
+    /// Positions with `Sigma(0.1)` and with the diagonal covariance, and
+    /// states with `Sigmas` and with the diagonal covariance, give the same
+    /// elements and covariance; a sigma of 0 gives exactly the fit with no
+    /// noise. A covariance rotated from RIC sigmas, asymmetric at roundoff,
+    /// and a singular covariance are accepted.
+    ///
+    /// # Panics
+    /// * If equivalent forms differ or a valid covariance is refused
+    #[test]
+    fn test_fit_noise_forms() {
+        let t = truth(2);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let with_noise = |obs: &[FitObservation], f: &dyn Fn(&mut FitMeasurement)| {
+            let mut out = obs.to_vec();
+            for o in out.iter_mut() {
+                f(&mut o.measurement);
+            }
+            fit_gp(&out, &opts).expect("fits")
+        };
+        let same = |a: &FitResult, b: &FitResult, tol: f64| {
+            let (xa, _) = truth_unknowns(&a.sgp4);
+            let (xb, _) = truth_unknowns(&b.sgp4);
+            for k in 0..UNKNOWNS {
+                assert!(abs(xa[k] - xb[k]) <= tol * abs(xb[k]).max(1e-6), "x[{k}]");
+                for j in 0..UNKNOWNS {
+                    let (ca, cb) = (a.covariance[k][j], b.covariance[k][j]);
+                    let scale = sqrt(b.covariance[k][k] * b.covariance[j][j]);
+                    assert!(abs(ca - cb) <= 1e-8 * scale, "C[{k}][{j}]");
+                }
+            }
+        };
+        let positions = observe_every(&t, TRUTH_DAY - 0.5, 10.0, 145, false);
+        let sigma = with_noise(&positions, &|m| {
+            if let FitMeasurement::Position { noise, .. } = m {
+                *noise = Some(FitPositionNoise::Sigma(0.1));
+            }
+        });
+        let cov = with_noise(&positions, &|m| {
+            if let FitMeasurement::Position { noise, .. } = m {
+                *noise = Some(FitPositionNoise::Covariance(diagonal([0.01; 3])));
+            }
+        });
+        same(&sigma, &cov, 1e-12);
+
+        let states = observe_every(&t, TRUTH_DAY - 0.5, 30.0, 49, true);
+        let sigmas = with_noise(&states, &|m| {
+            if let FitMeasurement::State { noise, .. } = m {
+                *noise = Some(FitStateNoise::Sigmas {
+                    position: 0.01,
+                    velocity: 1e-5,
+                });
+            }
+        });
+        let cov = with_noise(&states, &|m| {
+            if let FitMeasurement::State { noise, .. } = m {
+                *noise = Some(FitStateNoise::Covariance(diagonal([
+                    1e-4, 1e-4, 1e-4, 1e-10, 1e-10, 1e-10,
+                ])));
+            }
+        });
+        same(&sigmas, &cov, 1e-12);
+
+        let zero = with_noise(&states, &|m| {
+            if let FitMeasurement::State { noise, .. } = m {
+                *noise = Some(FitStateNoise::Sigmas {
+                    position: 0.0,
+                    velocity: 0.0,
+                });
+            }
+        });
+        let none = fit_gp(&states, &opts).expect("fits");
+        assert_eq!(zero.covariance, none.covariance);
+        assert_eq!(zero.sgp4.gp.mean_motion, none.sgp4.gp.mean_motion);
+        assert_eq!(zero.residuals, none.residuals);
+
+        // RIC sigmas rotated into TEME at each position, and a singular one
+        let mut rotated = positions.clone();
+        for o in rotated.iter_mut() {
+            let state = sgp4_prop_datetime(&t, &o.datetime).expect("propagates");
+            let r = unit(&state.position);
+            let c = unit(&cross(&state.position, &state.velocity));
+            let i = cross(&c, &r);
+            let axes = [r, i, c];
+            let sig2 = [0.01, 1.0, 0.04];
+            let m: [[f64; 3]; 3] = core::array::from_fn(|a| {
+                core::array::from_fn(|b| (0..3).map(|k| axes[k][a] * sig2[k] * axes[k][b]).sum())
+            });
+            if let FitMeasurement::Position { noise, .. } = &mut o.measurement {
+                *noise = Some(FitPositionNoise::Covariance(m));
+            }
+        }
+        assert!(fit_gp(&rotated, &opts).is_ok());
+        let singular = with_noise(&positions, &|m| {
+            if let FitMeasurement::Position { noise, .. } = m {
+                *noise = Some(FitPositionNoise::Covariance(diagonal([0.01, 0.01, 0.0])));
+            }
+        });
+        assert!(singular.rms_position < 1e-6, "{}", singular.rms_position);
+    }
+
+    /// Measurement noise below the model error changes little; far above, it down-weights
+    ///
+    /// States with 10 m and 1 cm/s of stated noise give the same P as with
+    /// none, within 0.01%. With 10 times the model error stated on every
+    /// state, the data's information falls about 101 times.
+    ///
+    /// # Panics
+    /// * If P doesn't scale as the noise model says
+    #[test]
+    fn test_fit_noise_level() {
+        let t = truth(2);
+        let (x, _) = truth_unknowns(&t);
+        let opts = epoch_opts(TRUTH_DAY);
+        let states = observe_every(&t, TRUTH_DAY - 0.5, 30.0, 49, true);
+        let n0 = lm_setup(&states, &opts).guess.n0;
+        let with = |position: f64, velocity: f64| -> Vec<FitObservation> {
+            let mut out = states.clone();
+            for o in out.iter_mut() {
+                if let FitMeasurement::State { noise, .. } = &mut o.measurement {
+                    *noise = Some(FitStateNoise::Sigmas { position, velocity });
+                }
+            }
+            out
+        };
+        let p_none = information_inverse(&states, &opts, &x);
+        let p_small = information_inverse(&with(0.01, 1e-5), &opts, &x);
+        for i in 0..UNKNOWNS {
+            assert!(abs(p_small[i][i] / p_none[i][i] - 1.0) < 1e-4, "entry {i}");
+        }
+        let big = 10.0 * MODEL_ERROR_SIGMA;
+        let p_big = information_inverse(&with(big, n0 / SECONDS_PER_MINUTE * big), &opts, &x);
+        for i in 0..6 {
+            let ratio = p_big[i][i] / p_none[i][i];
+            assert!(abs(ratio / 101.0 - 1.0) < 0.02, "entry {i}: {ratio}");
+        }
+    }
+
+    /// Monte Carlo statistics of a fit with K noisy data sets
+    ///
+    /// # Arguments
+    /// * `make` - Builds the observations for a seed
+    /// * `opts` - The fit options
+    /// * `truth` - The truth propagator
+    /// * `k` - The number of fits
+    ///
+    /// # Returns
+    /// * `(mean_nees, variance_factors, z)` - The mean NEES with the returned
+    ///   covariance, each fit's variance factor, and the mean error of each
+    ///   unknown over its standard error
+    ///
+    /// # Panics
+    /// * If a fit fails, takes more than 15 builds, or its covariance isn't
+    ///   positive definite
+    fn monte_carlo(
+        make: &dyn Fn(u64) -> Vec<FitObservation>,
+        opts: &FitOptions,
+        truth: &Sgp4,
+        k: usize,
+    ) -> (f64, Vec<f64>, [f64; UNKNOWNS]) {
+        let (x_true, _) = truth_unknowns(truth);
+        let mut nees = 0.0;
+        let mut factors = Vec::new();
+        let mut sum = [0.0; UNKNOWNS];
+        let mut sum_sq = [0.0; UNKNOWNS];
+        for seed in 0..k {
+            let result = fit_gp(&make(seed as u64), opts).expect("fits");
+            assert!(
+                result.iterations <= 15,
+                "seed {seed}: {} builds",
+                result.iterations
+            );
+            let (x, _) = truth_unknowns(&result.sgp4);
+            let mut d: [f64; UNKNOWNS] = core::array::from_fn(|i| x[i] - x_true[i]);
+            d[5] = wrap_pi(d[5]);
+            let l = crate::linalg::cholesky(&result.covariance).expect("positive definite");
+            let y = solve_lower(&l, &d);
+            nees += y.iter().map(|v| v * v).sum::<f64>();
+            factors.push(result.variance_factor.expect("degrees of freedom"));
+            for i in 0..UNKNOWNS {
+                sum[i] += d[i];
+                sum_sq[i] += d[i] * d[i];
+            }
+        }
+        let kf = k as f64;
+        let z = core::array::from_fn(|i| {
+            let mean = sum[i] / kf;
+            let sd = sqrt(sum_sq[i] / kf - mean * mean);
+            mean / (sd / sqrt(kf))
+        });
+        (nees / kf, factors, z)
+    }
+
+    /// Check Monte Carlo statistics against their expected distributions
+    ///
+    /// The mean NEES is within the 99% bounds of chi^2(K*p)/K, each mean
+    /// error within 3.5 standard errors of 0, the mean variance factor within
+    /// 4 standard errors of 1, and the sample sigma of the variance factors
+    /// within 40% of sqrt(2/dof).
+    ///
+    /// # Arguments
+    /// * `name` - The case, for messages
+    /// * `stats` - The result of [`monte_carlo`]
+    /// * `dof` - Degrees of freedom of each fit, rows - p
+    ///
+    /// # Panics
+    /// * If a statistic is out of bounds
+    fn check_monte_carlo(name: &str, stats: &(f64, Vec<f64>, [f64; UNKNOWNS]), dof: f64) {
+        let (nees, factors, z) = stats;
+        let kf = factors.len() as f64;
+        let p = UNKNOWNS as f64;
+        let nees_sd = sqrt(2.0 * p / kf);
+        assert!(abs(nees - p) < 2.6 * nees_sd, "{name}: NEES {nees}");
+        for (i, zi) in z.iter().enumerate() {
+            assert!(abs(*zi) < 3.5, "{name}: unknown {i} biased, z = {zi}");
+        }
+        let mean = factors.iter().sum::<f64>() / kf;
+        let sd = sqrt(factors.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (kf - 1.0));
+        let expected = sqrt(2.0 / dof);
+        assert!(
+            abs(mean - 1.0) < 4.0 * expected / sqrt(kf),
+            "{name}: mean {mean}"
+        );
+        assert!(
+            abs(sd / expected - 1.0) < 0.4,
+            "{name}: sd {sd} vs {expected}"
+        );
+    }
+
+    /// Noisy ISS states over 3 days, for the Monte Carlo
+    ///
+    /// # Arguments
+    /// * `t` - The truth
+    /// * `seed` - The noise seed
+    ///
+    /// # Returns
+    /// * `obs` - 145 states every 30 minutes around the epoch, with noise of
+    ///   exactly the model error
+    fn noisy_states(t: &Sgp4, seed: u64) -> Vec<FitObservation> {
+        let n = rad_per_min(t.gp.mean_motion);
+        let mut rng = 1000 + seed;
+        let mut obs = observe_every(t, TRUTH_DAY - 1.5, 30.0, 145, true);
+        for o in obs.iter_mut() {
+            add_noise(
+                o,
+                MODEL_ERROR_SIGMA,
+                n / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA,
+                &mut rng,
+            );
+        }
+        obs
+    }
+
+    /// Monte Carlo: the fit is unbiased and its covariance and variance factor are right
+    ///
+    /// 50 fits of 3 days of ISS states with noise of exactly the model
+    /// error: no unknown is biased, the mean NEES with the returned
+    /// covariance is about p, and the variance factor follows
+    /// chi^2(dof)/dof.
+    ///
+    /// # Panics
+    /// * If a statistic is out of bounds
+    #[test]
+    fn test_fit_monte_carlo() {
+        let t = truth(2);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let stats = monte_carlo(&|seed| noisy_states(&t, seed), &opts, &t, 50);
+        check_monte_carlo("ISS states", &stats, (145 * 6 + 1 - UNKNOWNS) as f64);
+    }
+
+    /// Monte Carlo at K = 500, run by hand
+    ///
+    /// # Panics
+    /// * If a statistic is out of bounds
+    #[test]
+    #[ignore]
+    fn test_fit_monte_carlo_large() {
+        let t = truth(2);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let stats = monte_carlo(&|seed| noisy_states(&t, seed), &opts, &t, 500);
+        check_monte_carlo(
+            "ISS states, K = 500",
+            &stats,
+            (145 * 6 + 1 - UNKNOWNS) as f64,
+        );
+    }
+
+    /// Two sensors: GPS-like states and radar-like positions beat either alone
+    ///
+    /// GPS-like states every 10 minutes (10 m, 1 cm/s) and radar-like
+    /// positions between them (100 m) over a day, each with the model error
+    /// added: the combined P is below each sensor's alone in every variance,
+    /// and over 50 noisy fits the mean NEES is about p and the variance
+    /// factor about 1.
+    ///
+    /// # Panics
+    /// * If combining loses information or a statistic is out of bounds
+    #[test]
+    fn test_fit_two_sensors() {
+        let t = truth(2);
+        let n = rad_per_min(t.gp.mean_motion);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let count = 145;
+        let sensors = |seed: Option<u64>| -> (Vec<FitObservation>, Vec<FitObservation>) {
+            let mut gps = observe_every(&t, TRUTH_DAY - 0.5, 10.0, count, true);
+            let mut radar = observe_every(
+                &t,
+                TRUTH_DAY - 0.5 + 5.0 / MINUTES_PER_DAY,
+                10.0,
+                count - 1,
+                false,
+            );
+            let model_v = n / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
+            if let Some(seed) = seed {
+                let mut rng = 500 + seed;
+                for o in gps.iter_mut() {
+                    add_noise(o, MODEL_ERROR_SIGMA, model_v, &mut rng);
+                    add_noise(o, 0.01, 1e-5, &mut rng);
+                }
+                for o in radar.iter_mut() {
+                    add_noise(o, MODEL_ERROR_SIGMA, 0.0, &mut rng);
+                    add_noise(o, 0.1, 0.0, &mut rng);
+                }
+            }
+            for o in gps.iter_mut() {
+                if let FitMeasurement::State { noise, .. } = &mut o.measurement {
+                    *noise = Some(FitStateNoise::Sigmas {
+                        position: 0.01,
+                        velocity: 1e-5,
+                    });
+                }
+            }
+            for o in radar.iter_mut() {
+                if let FitMeasurement::Position { noise, .. } = &mut o.measurement {
+                    *noise = Some(FitPositionNoise::Sigma(0.1));
+                }
+            }
+            (gps, radar)
+        };
+        let (x, _) = truth_unknowns(&t);
+        let (gps, radar) = sensors(None);
+        let both: Vec<FitObservation> = gps.iter().chain(&radar).copied().collect();
+        let p_gps = information_inverse(&gps, &opts, &x);
+        let p_radar = information_inverse(&radar, &opts, &x);
+        let p_both = information_inverse(&both, &opts, &x);
+        for i in 0..UNKNOWNS {
+            assert!(
+                p_both[i][i] < p_gps[i][i] && p_both[i][i] < p_radar[i][i],
+                "entry {i}"
+            );
+        }
+        let make = |seed: u64| {
+            let (gps, radar) = sensors(Some(seed));
+            gps.into_iter().chain(radar).collect()
+        };
+        let stats = monte_carlo(&make, &opts, &t, 50);
+        let dof = (count * 6 + (count - 1) * 3 + 1 - UNKNOWNS) as f64;
+        check_monte_carlo("two sensors", &stats, dof);
     }
 }
