@@ -1322,8 +1322,9 @@ const BSTAR_STEP_SCALE: f64 = 1e-3;
 ///
 /// About 100 times the Jacobian's finite-difference error, so a direction
 /// that differs from the others only by that error is never treated as
-/// determined. Below it the step test is skipped. Provisional; set by the
-/// rank test (implementation step 7).
+/// determined. Below it the step test is skipped. Degenerate synthetic cases
+/// fall below it; real fits sit far above it, at 0.05 to 0.24 over 1 to 3
+/// days and 0.03 for a 10-minute pass of positions.
 const RANK_TOLERANCE: f64 = 1e-4;
 
 /// Variance floor of the fit, s^2_floor
@@ -12591,6 +12592,298 @@ mod tests {
             Err(FitError::Sgp4(Sgp4Error::InvalidDeltaT)) => {}
             Ok(_) => panic!("fitted"),
             Err(err) => panic!("{err:?}"),
+        }
+    }
+
+    /// The real-data fixtures: file, name and position RMS bounds
+    ///
+    /// Each file in `test/fit_real` holds 3 days of a real orbit every 10
+    /// minutes, converted to TEME (see `test/TEST.md`). The bounds are the
+    /// largest full-state RMS expected over 1 and 3 days \[km\], about 1.5
+    /// times the measured values.
+    const REAL_FIXTURES: [(&str, f64, f64); 4] = [
+        ("s1a", 0.9, 0.95),
+        ("gps_g05", 0.2, 0.45),
+        ("qzss_j02", 1.3, 1.9),
+        ("qzss_j03", 1.4, 1.9),
+    ];
+
+    /// Read a real-data fixture
+    ///
+    /// # Arguments
+    /// * `name` - The file name in `test/fit_real`, without `.csv`
+    ///
+    /// # Returns
+    /// * `rows` - The UTC time and TEME state (km, km/s) of each line
+    ///
+    /// # Panics
+    /// * If the file can't be read or a line doesn't parse
+    fn real_fixture(name: &str) -> Vec<(DateTime, [f64; 6])> {
+        let path = std::format!("test/fit_real/{name}.csv");
+        let text = std::fs::read_to_string(&path).expect("fixture file");
+        text.lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<&str> = line.split(',').collect();
+                assert_eq!(fields.len(), 7, "{name}: {line}");
+                let t = fields[0].trim_end_matches('Z');
+                let datetime = DateTime {
+                    year: t[0..4].parse().expect("year"),
+                    month: t[5..7].parse().expect("month"),
+                    day: t[8..10].parse().expect("day"),
+                    hour: t[11..13].parse().expect("hour"),
+                    minute: t[14..16].parse().expect("minute"),
+                    second: t[17..].parse().expect("second"),
+                    timezone: Timezone::UTC,
+                };
+                let state = core::array::from_fn(|k| fields[k + 1].parse().expect("number"));
+                (datetime, state)
+            })
+            .collect()
+    }
+
+    /// Observations from fixture rows, a day at a time
+    ///
+    /// # Arguments
+    /// * `rows` - The fixture rows, every 10 minutes
+    /// * `start_day` - The first day to use, from the start of the fixture
+    /// * `days` - The number of days
+    /// * `with_velocity` - True for full states, false for positions
+    ///
+    /// # Returns
+    /// * `obs` - The observations, ends included
+    fn real_obs(
+        rows: &[(DateTime, [f64; 6])],
+        start_day: usize,
+        days: usize,
+        with_velocity: bool,
+    ) -> Vec<FitObservation> {
+        rows[144 * start_day..=144 * (start_day + days)]
+            .iter()
+            .map(|(datetime, s)| {
+                let position = [s[0], s[1], s[2]];
+                let measurement = if with_velocity {
+                    FitMeasurement::State {
+                        frame: CoordinateFrame::TEME,
+                        position,
+                        velocity: [s[3], s[4], s[5]],
+                        noise: None,
+                    }
+                } else {
+                    FitMeasurement::Position {
+                        frame: CoordinateFrame::TEME,
+                        position,
+                        noise: None,
+                    }
+                };
+                new_fit_observation(*datetime, measurement)
+            })
+            .collect()
+    }
+
+    /// Real orbits fit with default options and reject nothing
+    ///
+    /// Sentinel-1A, GPS G05 and QZSS J02 and J03, full states over 1 and 3
+    /// days: each fit converges within 10 builds, rejects no observation,
+    /// stays under its RMS bound, and reports a variance factor below 1,
+    /// since SGP4's error on these orbits is under the 1 km model error. Each
+    /// takes its intended SGP4 path: Sentinel-1A near-Earth and retrograde,
+    /// with drag (B* above 0); GPS deep space without resonance; QZSS the
+    /// whole-day resonance.
+    ///
+    /// # Panics
+    /// * If a fit fails, rejects, or misses its bound
+    #[test]
+    fn test_real_full_states() {
+        for (name, bound_1, bound_3) in REAL_FIXTURES {
+            let rows = real_fixture(name);
+            assert_eq!(rows.len(), 433, "{name}");
+            for (days, bound) in [(1, bound_1), (3, bound_3)] {
+                let obs = real_obs(&rows, 0, days, true);
+                let result = match fit_gp(&obs, &FitOptions::default()) {
+                    Ok(result) => result,
+                    Err(err) => panic!("{name} {days} d: {err:?}"),
+                };
+                assert!(
+                    result.rejected.is_empty(),
+                    "{name} {days} d: {:?}",
+                    result.rejected
+                );
+                assert!(
+                    result.iterations <= 10,
+                    "{name} {days} d: {}",
+                    result.iterations
+                );
+                assert!(
+                    result.rms_position < bound,
+                    "{name} {days} d: {}",
+                    result.rms_position
+                );
+                let factor = result.variance_factor.expect("dof");
+                assert!(factor < 1.0, "{name} {days} d: {factor}");
+                let sgp4 = &result.sgp4;
+                let resonant = (
+                    sgp4.branches.whole_day_resonance,
+                    sgp4.branches.half_day_resonance,
+                );
+                match name {
+                    "s1a" => {
+                        assert!(!sgp4.deep_space, "{name}");
+                        assert_eq!(result.retrograde_factor, -1.0, "{name}");
+                        assert!(sgp4.gp.bstar > 0.0, "{name} {days} d: {}", sgp4.gp.bstar);
+                    }
+                    "gps_g05" => {
+                        assert!(sgp4.deep_space, "{name}");
+                        assert_eq!(resonant, (false, false), "{name}");
+                        assert_eq!(result.retrograde_factor, 1.0, "{name}");
+                    }
+                    _ => {
+                        assert!(sgp4.deep_space, "{name}");
+                        assert_eq!(resonant, (true, false), "{name}");
+                        assert_eq!(result.retrograde_factor, 1.0, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Real orbits predict the next day within bounds
+    ///
+    /// Each fixture fit over its first 2 days, full states, then propagated
+    /// over the third: the RMS position error against the real orbit stays
+    /// under a bound about twice the measured value (Sentinel-1A 0.64 km,
+    /// GPS 0.52 km, QZSS 1.46-1.51 km), so a regression in
+    /// prediction (B*, the resonance terms) shows even when the fit itself
+    /// looks fine.
+    ///
+    /// # Panics
+    /// * If a prediction misses its bound
+    #[test]
+    fn test_real_prediction() {
+        for (name, bound) in [
+            ("s1a", 1.3),
+            ("gps_g05", 1.0),
+            ("qzss_j02", 3.0),
+            ("qzss_j03", 3.0),
+        ] {
+            let rows = real_fixture(name);
+            let result =
+                fit_gp(&real_obs(&rows, 0, 2, true), &FitOptions::default()).expect("fits");
+            let third = &rows[288..];
+            let sum: f64 = third
+                .iter()
+                .map(|(datetime, s)| {
+                    let p = sgp4_prop_datetime(&result.sgp4, datetime)
+                        .expect("propagates")
+                        .position;
+                    (0..3).map(|k| (p[k] - s[k]) * (p[k] - s[k])).sum::<f64>()
+                })
+                .sum();
+            let rms = sqrt(sum / third.len() as f64);
+            assert!(rms < bound, "{name}: {rms} km");
+        }
+    }
+
+    /// The variance factor is stable across neighbouring arcs
+    ///
+    /// Of three consecutive 1-day arcs of each fixture, neighbours give
+    /// variance factors within a factor of 2. Sentinel-1A varies by about 4%;
+    /// GPS and QZSS drift over the days (GPS doubles in 3), with the Moon and
+    /// Sun geometry that SGP4's lunisolar terms only approximate.
+    ///
+    /// # Panics
+    /// * If the variance factors spread too far
+    #[test]
+    fn test_real_variance_stable() {
+        for (name, _, _) in REAL_FIXTURES {
+            let rows = real_fixture(name);
+            let factors: Vec<f64> = (0..3)
+                .map(|day| {
+                    let obs = real_obs(&rows, day, 1, true);
+                    let result = fit_gp(&obs, &FitOptions::default()).expect("fits");
+                    assert!(result.rejected.is_empty(), "{name} day {day}");
+                    result.variance_factor.expect("dof")
+                })
+                .collect();
+            for pair in factors.windows(2) {
+                let ratio = pair[0].max(pair[1]) / pair[0].min(pair[1]);
+                assert!(ratio < 2.0, "{name}: {factors:?}");
+            }
+        }
+    }
+
+    /// Positions alone give the full-state orbit on real data
+    ///
+    /// Each fixture over 1 and 3 days with its velocities dropped: the fit
+    /// starts from Gibbs/Herrick-Gibbs triples, converges with default
+    /// options, rejects nothing, and its positions along the arc stay within
+    /// the full-state fit's `rms_position` of that fit's.
+    ///
+    /// # Panics
+    /// * If a position-only fit fails or strays from the full-state fit
+    #[test]
+    fn test_real_positions_only() {
+        for (name, _, _) in REAL_FIXTURES {
+            let rows = real_fixture(name);
+            for days in [1, 3] {
+                let full = fit_gp(&real_obs(&rows, 0, days, true), &FitOptions::default())
+                    .expect("full states fit");
+                let obs = real_obs(&rows, 0, days, false);
+                let result = match fit_gp(&obs, &FitOptions::default()) {
+                    Ok(result) => result,
+                    Err(err) => panic!("{name} {days} d: {err:?}"),
+                };
+                assert!(result.rejected.is_empty(), "{name} {days} d");
+                assert!(result.rms_velocity.is_none(), "{name} {days} d");
+                assert!(
+                    result.iterations <= 10,
+                    "{name} {days} d: {}",
+                    result.iterations
+                );
+                let apart = obs
+                    .iter()
+                    .map(|o| distance(&result.sgp4, &full.sgp4, &o.datetime))
+                    .fold(0.0, f64::max);
+                assert!(
+                    apart < full.rms_position,
+                    "{name} {days} d: {apart} vs {}",
+                    full.rms_position
+                );
+            }
+        }
+    }
+
+    /// Stated measurement noise well below the model error changes little
+    ///
+    /// Each fixture's positions over 3 days with 100 m Gaussian noise added
+    /// and stated: the elements stay within 1.5 sigma of the clean
+    /// position-only fit, by the noisy fit's covariance, and the variance
+    /// factor grows by less than half. The 1.5 sigma holds for this seed; it
+    /// is a regression check, not a bound, since a 2 sigma draw in one of 7
+    /// unknowns is ordinary.
+    ///
+    /// # Panics
+    /// * If the noisy fit moves too far
+    #[test]
+    fn test_real_position_noise() {
+        for (name, _, _) in REAL_FIXTURES {
+            let rows = real_fixture(name);
+            let clean_obs = real_obs(&rows, 0, 3, false);
+            let clean = fit_gp(&clean_obs, &FitOptions::default()).expect("fits");
+            let mut obs = clean_obs;
+            let mut rng = 21;
+            for o in obs.iter_mut() {
+                add_noise(o, 0.1, 0.0, &mut rng);
+                if let FitMeasurement::Position { noise, .. } = &mut o.measurement {
+                    *noise = Some(FitPositionNoise::Sigma(0.1));
+                }
+            }
+            let noisy = fit_gp(&obs, &FitOptions::default()).expect("fits");
+            assert!(noisy.rejected.is_empty(), "{name}");
+            let apart = sigmas_apart(&noisy, &clean);
+            assert!(apart < 1.5, "{name}: {apart} sigma");
+            let growth = noisy.variance_factor.expect("dof") / clean.variance_factor.expect("dof");
+            assert!(growth < 1.5, "{name}: variance factor x{growth}");
         }
     }
 
