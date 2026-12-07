@@ -19,8 +19,9 @@
 //! fixed-point loop and the candidates built from full states and from
 //! Gibbs/Herrick-Gibbs triples of positions), the Levenberg-Marquardt
 //! solve, which holds the branch choices SGP4 makes from the elements, slides
-//! along an edge between branches it reaches, and fits both sides of the
-//! edges near its result, the outlier rejection (a pre-screen of gross
+//! along an edge between branches it reaches, fits both sides of the edges
+//! near its result, and certifies a result that stalls at SGP4's
+//! eccentricity floor, the outlier rejection (a pre-screen of gross
 //! errors before the first fit, then passes that reject and refit), and the
 //! finish: the covariance, the output element set and the residuals.
 
@@ -1397,6 +1398,43 @@ const EDGE_TRIGGER: f64 = 3.0;
 ///
 /// Directions below it are the ones the active edges remove.
 const EDGE_SINGULAR_FLOOR: f64 = 1e-12;
+
+/// Radius of the eccentricity floor disk, in e
+///
+/// SGP4 replaces an eccentricity below 1e-6 by 1e-6 at each propagation
+/// time, after the secular and lunisolar terms have moved it, so near e = 0
+/// the cost has creases that a linearization with the 6e-6 finite-difference
+/// step can't follow, and a run can stall at its optimum. A run that stalls
+/// with |(a_f, a_g)| at or below this radius is certified at the floor
+/// ([`floor_certificate`]). Measured on near-circular LEO and GEO truths
+/// from e = 0 to 1e-5 with noise from 0 to 1 km, every stalled run was
+/// within 2.0e-6.
+const FLOOR_DISK: f64 = 3e-6;
+
+/// Eccentricities of the probes outside the floor disk
+///
+/// One ring just outside the disk and one past the finite-difference step,
+/// so a better point outside the disk is seen from either.
+const FLOOR_PROBE_RADII: [f64; 2] = [4e-6, 1e-5];
+
+/// Directions of the probes on each ring, and of the search inside the disk
+///
+/// Evenly spaced in the angle of (a_f, a_g). Inside the disk they start at
+/// the current eccentricity vector's own direction, so one points straight
+/// inward: the cost there is a narrow valley along that direction, because
+/// turning the vector moves the floored perigee.
+const FLOOR_PROBE_DIRECTIONS: usize = 8;
+
+/// Most rounds of the floor certificate
+///
+/// Each round whose probes find a better point outside the disk continues
+/// the fit from it.
+const FLOOR_ROUNDS: usize = 4;
+
+/// Smallest step of the search inside the floor disk, in e
+///
+/// The search halves its step from half the disk radius down to this.
+const FLOOR_SEARCH_STEP: f64 = 1e-8;
 
 // ---------
 // Functions
@@ -5469,6 +5507,32 @@ fn tie_margin(cost: f64, rows_b: usize) -> f64 {
 /// stopped, with its own iteration cap and without stopping early, and the
 /// sides are fit again from its result.
 ///
+/// A chosen run that stalls inside the eccentricity floor disk is then
+/// certified there or left as it is ([`certify_at_floor`]).
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the starting branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The starting point
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `fit` - The chosen run, the branches it held and the builds of every
+///   run, the certificate's included
+pub(crate) fn fit_sides(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> SideFit {
+    let fit = edge_sides(problem, kept, x0, opts);
+    certify_at_floor(problem, kept, fit, opts)
+}
+
+/// Fit on both sides of the edges near a result, without the floor certificate
+///
+/// The body of [`fit_sides`] before the floor certificate.
+///
 /// # Arguments
 /// * `problem` - The fixed data of the fit, holding the starting branches
 /// * `kept` - Input indices of the observations in the fit
@@ -5477,7 +5541,7 @@ fn tie_margin(cost: f64, rows_b: usize) -> f64 {
 ///
 /// # Returns
 /// * `fit` - The chosen run, the branches it held and the builds of every run
-pub(crate) fn fit_sides(
+fn edge_sides(
     problem: &LmProblem,
     kept: &[usize],
     x0: &[f64; UNKNOWNS],
@@ -5586,6 +5650,312 @@ fn held_to<'a>(problem: &LmProblem<'a>, branches: Branches) -> LmProblem<'a> {
         bstar_width: problem.bstar_width,
         wgs: problem.wgs,
     }
+}
+
+/// Certify a fit that stalled inside the eccentricity floor disk
+///
+/// A chosen run that didn't converge, with |(a_f, a_g)| at or below
+/// [`FLOOR_DISK`], goes to [`floor_certificate`] with the branches it held.
+/// If the certificate passes, its run replaces the chosen one; otherwise the
+/// chosen run stands. Either way the certificate's builds are added.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `fit` - The fit on both sides of the edges
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `fit` - The fit, its run certified if the certificate passed
+fn certify_at_floor(
+    problem: &LmProblem,
+    kept: &[usize],
+    mut fit: SideFit,
+    opts: &FitOptions,
+) -> SideFit {
+    let stalled = !matches!(fit.run.status, LmStatus::Converged | LmStatus::StartFailed);
+    if !stalled || eccentricity(&fit.run.x) > FLOOR_DISK {
+        return fit;
+    }
+    let held = held_to(problem, fit.branches);
+    let (certified, builds) = floor_certificate(&held, kept, &fit.run.x, opts);
+    fit.iterations += builds;
+    if let Some(run) = certified {
+        fit.run = run;
+    }
+    fit
+}
+
+/// Certificate of an optimum at SGP4's eccentricity floor
+///
+/// Inside the floor disk the linearization can't follow the cost, so the
+/// step test can't certify a point there; this certifies it directly, in
+/// rounds. A round from a point inside the disk:
+/// 1. Holds (a_f, a_g) and fits the other five unknowns
+///    ([`held_eccentricity_run`]); they must pass the step test.
+/// 2. Searches inside the disk for a lower point ([`disk_search`]).
+/// 3. Probes outside the disk: from the search's result with (a_f, a_g)
+///    moved to each of [`FLOOR_PROBE_DIRECTIONS`] directions on each ring of
+///    [`FLOOR_PROBE_RADII`], the other five refit with (a_f, a_g) held.
+/// 4. If no probe's cost is below the search's result by more than the step
+///    test's threshold ([`step_threshold`]), that result is certified.
+///    Otherwise the next round starts from the lowest probe.
+///
+/// A round from a point outside the disk runs Levenberg-Marquardt from it;
+/// its result is certified if it converges, goes to the next round if it
+/// stalls inside the disk, and fails the certificate otherwise. At most
+/// [`FLOOR_ROUNDS`] rounds are run.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit, holding the stalled run's
+///   branches
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The stalled point
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `(certified, builds)` - The certified run with status
+///   [`LmStatus::Converged`], or `None` if the certificate fails; and the
+///   Jacobian builds of every run it made
+fn floor_certificate(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> (Option<LmRun>, usize) {
+    let rows_b = residual_rows(problem, kept);
+    let mut x = *x0;
+    let mut builds = 0;
+    for _ in 0..FLOOR_ROUNDS {
+        if eccentricity(&x) > FLOOR_DISK {
+            let run = levenberg_marquardt(problem, kept, &x, opts);
+            builds += run.iterations;
+            if run.status == LmStatus::Converged {
+                return (Some(run), builds);
+            }
+            if !run.cost.is_finite() || eccentricity(&run.x) > FLOOR_DISK {
+                return (None, builds);
+            }
+            x = run.x;
+            continue;
+        }
+        let held = held_eccentricity_run(problem, kept, &x, opts);
+        builds += held.iterations;
+        if held.status != LmStatus::Converged {
+            return (None, builds);
+        }
+        let (held, search_builds) = disk_search(problem, kept, held, opts);
+        builds += search_builds;
+        let threshold = step_threshold(held.cost, rows_b, opts.tolerance);
+        let mut better: Option<LmRun> = None;
+        for radius in FLOOR_PROBE_RADII {
+            for k in 0..FLOOR_PROBE_DIRECTIONS {
+                let angle = 2.0 * PI * k as f64 / FLOOR_PROBE_DIRECTIONS as f64;
+                let mut start = held.x;
+                start[1] = radius * cos(angle);
+                start[2] = radius * sin(angle);
+                let probe = held_eccentricity_run(problem, kept, &start, opts);
+                builds += probe.iterations;
+                let lower = probe.cost < held.cost - threshold;
+                if lower && better.as_ref().is_none_or(|b| probe.cost < b.cost) {
+                    better = Some(probe);
+                }
+            }
+        }
+        match better {
+            None => return (Some(held), builds),
+            Some(probe) => x = probe.x,
+        }
+    }
+    (None, builds)
+}
+
+/// Search for the eccentricity vector inside the floor disk
+///
+/// A compass search in (a_f, a_g) with the other five unknowns refit at each
+/// probe ([`held_eccentricity_run`]). From the current point it probes
+/// [`FLOOR_PROBE_DIRECTIONS`] directions at the current step, the first
+/// along the current eccentricity vector, skipping probes outside
+/// [`FLOOR_DISK`]. It moves to the lowest probe that converged and lowers
+/// the cost by more than the step test's threshold ([`step_threshold`]) at
+/// the current point, and otherwise halves the step, from half the disk
+/// radius down to [`FLOOR_SEARCH_STEP`].
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `start` - The converged held run to start from, inside the disk
+/// * `opts` - The fit options
+///
+/// # Returns
+/// * `(best, builds)` - The lowest converged held run found, `start` if none
+///   is lower, and the Jacobian builds of every probe
+fn disk_search(
+    problem: &LmProblem,
+    kept: &[usize],
+    start: LmRun,
+    opts: &FitOptions,
+) -> (LmRun, usize) {
+    let rows_b = residual_rows(problem, kept);
+    let mut best = start;
+    let mut builds = 0;
+    let mut step = FLOOR_DISK / 2.0;
+    while step >= FLOOR_SEARCH_STEP {
+        let threshold = step_threshold(best.cost, rows_b, opts.tolerance);
+        let mut moved: Option<LmRun> = None;
+        let heading = atan2(best.x[2], best.x[1]);
+        for k in 0..FLOOR_PROBE_DIRECTIONS {
+            let angle = heading + 2.0 * PI * k as f64 / FLOOR_PROBE_DIRECTIONS as f64;
+            let mut x = best.x;
+            x[1] += step * cos(angle);
+            x[2] += step * sin(angle);
+            if eccentricity(&x) > FLOOR_DISK {
+                continue;
+            }
+            let probe = held_eccentricity_run(problem, kept, &x, opts);
+            builds += probe.iterations;
+            if probe.status == LmStatus::Converged
+                && probe.cost < best.cost - threshold
+                && moved.as_ref().is_none_or(|m| probe.cost < m.cost)
+            {
+                moved = Some(probe);
+            }
+        }
+        match moved {
+            Some(run) => best = run,
+            None => step /= 2.0,
+        }
+    }
+    (best, builds)
+}
+
+/// Levenberg-Marquardt with the eccentricity vector held
+///
+/// Fits n, chi, psi, lambda and B* with (a_f, a_g) held at their values in
+/// `x0`, holding the branches of `problem`. Each iteration builds the full
+/// Jacobian and holds a_f and a_g by two constant rows in the constrained
+/// step of the edges ([`edge_solve`]), so the step test is the one along
+/// them ([`tangent_converged`]) and the damping is that of
+/// [`levenberg_marquardt`]. A trial point whose own branches aren't the held
+/// ones is rejected like a step that raises the cost. Branch edges aren't
+/// activated: the certificate only runs inside the floor disk.
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The starting point, with the eccentricity vector to hold
+/// * `opts` - The fit options, for the iteration cap, tolerance and damping
+///
+/// # Returns
+/// * `run` - As for [`levenberg_marquardt`], with no active edges
+fn held_eccentricity_run(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+    opts: &FitOptions,
+) -> LmRun {
+    let mut run = LmRun {
+        x: *x0,
+        cost: f64::INFINITY,
+        iterations: 0,
+        status: LmStatus::StartFailed,
+        active: Vec::new(),
+        linearization: None,
+        slide_floor: None,
+    };
+    if !on_held_side(problem, x0) {
+        return run;
+    }
+    let Some(mut b) = whitened_residuals(problem, kept, x0) else {
+        return run;
+    };
+    run.cost = sum_of_squares(&b);
+    if !run.cost.is_finite() {
+        run.cost = f64::INFINITY;
+        return run;
+    }
+    let tau_max = kept_tau_max(problem, kept);
+    let mut mu = opts.initial_damping;
+    let mut nu = 2.0;
+    'iterations: loop {
+        if run.iterations == opts.max_iterations {
+            run.status = LmStatus::IterationLimit;
+            return run;
+        }
+        run.iterations += 1;
+        let steps = difference_steps(&run.x, tau_max);
+        let Some(mut a) = jacobian(problem, kept, &run.x, &b, &steps) else {
+            run.status = LmStatus::JacobianFailed;
+            return run;
+        };
+        let lin = linearize(&mut a, &b);
+        let rows: Vec<EdgeRow> = [1, 2]
+            .iter()
+            .map(|&k| {
+                let mut gradient = [0.0; UNKNOWNS];
+                gradient[k] = 1.0 / lin.scale[k];
+                EdgeRow {
+                    gradient,
+                    value: 1.0,
+                    target: 1.0,
+                }
+            })
+            .collect();
+        let Some(solve) = edge_solve(&lin, &rows) else {
+            run.status = LmStatus::JacobianFailed;
+            run.linearization = Some(lin);
+            return run;
+        };
+        if tangent_converged(&solve, &rows, run.cost, b.len(), opts.tolerance) {
+            run.status = LmStatus::Converged;
+            run.linearization = Some(lin);
+            return run;
+        }
+
+        // Damped steps along the held pair until one lowers the cost
+        loop {
+            if mu > opts.max_damping {
+                run.status = LmStatus::DampingLimit;
+                run.linearization = Some(lin);
+                return run;
+            }
+            if let Some((delta, predicted)) = edge_step(&lin, Some(&solve), mu)
+                && is_positive(predicted)
+            {
+                let mut trial: [f64; UNKNOWNS] =
+                    core::array::from_fn(|k| run.x[k] + delta[k] / lin.scale[k]);
+                trial[1] = run.x[1];
+                trial[2] = run.x[2];
+                if on_held_side(problem, &trial)
+                    && let Some(trial_b) = whitened_residuals(problem, kept, &trial)
+                {
+                    let trial_cost = sum_of_squares(&trial_b);
+                    let gain = (run.cost - trial_cost) / predicted;
+                    if trial_cost.is_finite() && gain > 0.0 {
+                        run.x = trial;
+                        run.cost = trial_cost;
+                        b = trial_b;
+                        mu = damping_after_accept(mu, gain);
+                        nu = 2.0;
+                        continue 'iterations;
+                    }
+                }
+            }
+            mu *= nu;
+            nu *= 2.0;
+        }
+    }
+}
+
+/// Eccentricity of a point
+///
+/// # Arguments
+/// * `x` - The unknowns
+///
+/// # Returns
+/// * `e` - |(a_f, a_g)|
+fn eccentricity(x: &[f64; UNKNOWNS]) -> f64 {
+    sqrt(x[1] * x[1] + x[2] * x[2])
 }
 
 /// Gross outliers set aside before the first fit
@@ -13121,5 +13491,242 @@ mod tests {
         let stats = monte_carlo(&make, &opts, &t, 50);
         let dof = (count * 6 + (count - 1) * 3 + 1 - UNKNOWNS) as f64;
         check_monte_carlo("two sensors", &stats, dof);
+    }
+
+    /// A truth with another eccentricity
+    ///
+    /// # Arguments
+    /// * `base` - The truth to copy
+    /// * `e` - The eccentricity
+    ///
+    /// # Returns
+    /// * `truth` - The propagator
+    ///
+    /// # Panics
+    /// * If the elements don't initialize
+    fn with_eccentricity(base: &Sgp4, e: f64) -> Sgp4 {
+        let mut gp = base.gp.clone();
+        gp.eccentricity = e;
+        init_sgp4(&gp, None).expect("valid elements")
+    }
+
+    /// Near-circular arcs of the floor certificate tests
+    ///
+    /// 1 day of ISS-type LEO every 10 minutes and 3 days of GEO every 30
+    /// minutes, centered on the epoch.
+    ///
+    /// # Returns
+    /// * `arcs` - Name, truth, arc length \[days\] and spacing \[min\] of each
+    fn floor_arcs() -> [(&'static str, Sgp4, f64, f64); 2] {
+        [("LEO", truth(2), 1.0, 10.0), ("GEO", truth(1), 3.0, 30.0)]
+    }
+
+    /// Observations of a near-circular arc
+    ///
+    /// # Arguments
+    /// * `t` - The truth
+    /// * `days` - The arc length, centered on [`TRUTH_DAY`] \[days\]
+    /// * `step` - The spacing \[min\]
+    /// * `with_velocity` - True for full states, false for positions
+    /// * `sigma` - Position noise per component \[km\], 0 for none; the
+    ///   velocity noise is sigma times the mean motion
+    /// * `seed` - The noise seed
+    ///
+    /// # Returns
+    /// * `observations` - The observations, in time order
+    fn floor_arc(
+        t: &Sgp4,
+        days: f64,
+        step: f64,
+        with_velocity: bool,
+        sigma: f64,
+        seed: u64,
+    ) -> Vec<FitObservation> {
+        let count = (days * MINUTES_PER_DAY / step) as usize + 1;
+        let mut obs = observe_every(t, TRUTH_DAY - days / 2.0, step, count, with_velocity);
+        if sigma > 0.0 {
+            let n = rad_per_min(t.gp.mean_motion);
+            let mut rng = 900 + seed;
+            for o in obs.iter_mut() {
+                add_noise(o, sigma, n / SECONDS_PER_MINUTE * sigma, &mut rng);
+            }
+        }
+        obs
+    }
+
+    /// Noise-free near-circular fits converge at SGP4's eccentricity floor
+    ///
+    /// Truths at e = 0, 1e-7 and 5e-7, inside the floor, from states and
+    /// positions. The fit on both sides of the edges stalls on the 1-day LEO
+    /// arc of states at e = 0; with the certificate every fit converges, and
+    /// stays within 0.2 mm of the truth over the arc on LEO (0.07 mm
+    /// measured) and 2 cm on GEO (7 mm measured, from positions).
+    ///
+    /// # Panics
+    /// * If the first fit converges without the certificate, a fit doesn't
+    ///   converge, or one is farther from the truth
+    #[test]
+    fn test_floor_certificate_noise_free() {
+        let (_, leo, days, step) = floor_arcs()[0].clone();
+        let t = with_eccentricity(&leo, 0.0);
+        let obs = floor_arc(&t, days, step, true, 0.0, 0);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let stalled = edge_sides(&problem, &kept, &x0, &opts);
+        assert_ne!(stalled.run.status, LmStatus::Converged);
+        assert!(eccentricity(&stalled.run.x) <= FLOOR_DISK);
+
+        for (name, base, days, step) in floor_arcs() {
+            let bound = if name == "LEO" { 2e-7 } else { 2e-5 };
+            for e in [0.0, 1e-7, 5e-7] {
+                for with_velocity in [true, false] {
+                    let t = with_eccentricity(&base, e);
+                    let obs = floor_arc(&t, days, step, with_velocity, 0.0, 0);
+                    let opts = FitOptions {
+                        bstar_prior_center: Some(t.gp.bstar),
+                        ..epoch_opts(TRUTH_DAY)
+                    };
+                    let result =
+                        fit_gp(&obs, &opts).unwrap_or_else(|err| panic!("{name} e = {e}: {err:?}"));
+                    let hours = (days * 24.0) as usize;
+                    let worst = (0..=hours)
+                        .map(|k| {
+                            let at = day(TRUTH_DAY - days / 2.0 + k as f64 / 24.0);
+                            distance(&result.sgp4, &t, &at)
+                        })
+                        .fold(0.0, f64::max);
+                    assert!(worst < bound, "{name} e = {e}: {worst} km");
+                }
+            }
+        }
+    }
+
+    /// Noisy near-circular fits converge as well as at the true eccentricity
+    ///
+    /// Truths at e = 0, 1e-7, 5e-7 and 2e-6 with 10 m of noise, from states
+    /// and positions. Every fit converges, and where the first fit stalls,
+    /// the certified cost is within the tie margin ([`tie_margin`]) of the
+    /// five other unknowns refit at the truth's eccentricity vector: the
+    /// data can't tell them apart.
+    ///
+    /// # Panics
+    /// * If a fit doesn't converge, no first fit stalls, or a certified fit
+    ///   costs more than the tie margin above the truth's
+    #[test]
+    fn test_floor_certificate_noisy() {
+        let mut certified = 0;
+        for (name, base, days, step) in floor_arcs() {
+            for e in [0.0, 1e-7, 5e-7, 2e-6] {
+                for with_velocity in [true, false] {
+                    let t = with_eccentricity(&base, e);
+                    let obs = floor_arc(&t, days, step, with_velocity, 1e-2, 1);
+                    let opts = FitOptions {
+                        bstar_prior_center: Some(t.gp.bstar),
+                        ..epoch_opts(TRUTH_DAY)
+                    };
+                    let label = std::format!("{name} e = {e}, states {with_velocity}");
+                    assert!(fit_gp(&obs, &opts).is_ok(), "{label}");
+
+                    let setup = lm_setup(&obs, &opts);
+                    let problem = setup_problem(&setup);
+                    let kept = all_kept(&setup);
+                    let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+                    let fit = edge_sides(&problem, &kept, &x0, &opts);
+                    if fit.run.status == LmStatus::Converged || e == 0.0 {
+                        // At e = 0 the truth's unknowns lose its argument of
+                        // perigee, which the floor still uses
+                        continue;
+                    }
+                    let held = held_to(&problem, fit.branches);
+                    let fit = certify_at_floor(&problem, &kept, fit, &opts);
+                    assert_eq!(fit.run.status, LmStatus::Converged, "{label}");
+                    certified += 1;
+                    let (xt, _) = truth_unknowns(&t);
+                    let mut at_truth = fit.run.x;
+                    at_truth[1] = xt[1];
+                    at_truth[2] = xt[2];
+                    let truth_run = held_eccentricity_run(&held, &kept, &at_truth, &opts);
+                    let rows_b = residual_rows(&held, &kept);
+                    let margin = tie_margin(fit.run.cost.max(truth_run.cost), rows_b);
+                    assert!(
+                        fit.run.cost <= truth_run.cost + margin,
+                        "{label}: {} against {}",
+                        fit.run.cost,
+                        truth_run.cost
+                    );
+                }
+            }
+        }
+        assert!(certified > 0);
+    }
+
+    /// The certificate leaves the disk when the optimum is outside it
+    ///
+    /// Noise-free LEO states from e = 1e-5, started from the truth with its
+    /// eccentricity vector set to 0: a probe outside the disk is lower, and
+    /// the fit from it converges at the truth's eccentricity.
+    ///
+    /// # Panics
+    /// * If the certificate fails or ends away from the truth's eccentricity
+    #[test]
+    fn test_floor_certificate_moves_out() {
+        let (_, leo, days, step) = floor_arcs()[0].clone();
+        let t = with_eccentricity(&leo, 1e-5);
+        let obs = floor_arc(&t, days, step, true, 0.0, 0);
+        let opts = FitOptions {
+            bstar_prior_center: Some(t.gp.bstar),
+            ..epoch_opts(TRUTH_DAY)
+        };
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let (mut x0, _) = truth_unknowns(&t);
+        x0[1] = 0.0;
+        x0[2] = 0.0;
+        let (run, builds) = floor_certificate(&problem, &kept, &x0, &opts);
+        let run = run.expect("certified");
+        assert_eq!(run.status, LmStatus::Converged);
+        assert!(builds > 0);
+        let e = eccentricity(&run.x);
+        assert!(abs(e - 1e-5) < 1e-8, "e = {e}");
+    }
+
+    /// The certificate leaves a converged fit and one stalled outside the disk
+    ///
+    /// # Panics
+    /// * If either fit changes
+    #[test]
+    fn test_floor_certificate_skips() {
+        let t = truth(2);
+        let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
+        let opts = epoch_opts(TRUTH_DAY);
+        let setup = lm_setup(&obs, &opts);
+        let problem = setup_problem(&setup);
+        let kept = all_kept(&setup);
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let converged = edge_sides(&problem, &kept, &x0, &opts);
+        assert_eq!(converged.run.status, LmStatus::Converged);
+        assert_eq!(
+            certify_at_floor(&problem, &kept, converged.clone(), &opts),
+            converged
+        );
+
+        let capped = FitOptions {
+            max_iterations: 1,
+            ..opts.clone()
+        };
+        let stalled = edge_sides(&problem, &kept, &x0, &capped);
+        assert_ne!(stalled.run.status, LmStatus::Converged);
+        assert!(eccentricity(&stalled.run.x) > FLOOR_DISK);
+        assert_eq!(
+            certify_at_floor(&problem, &kept, stalled.clone(), &capped),
+            stalled
+        );
     }
 }
