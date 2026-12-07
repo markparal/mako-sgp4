@@ -415,7 +415,6 @@ pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [Satellite Orbits by Montenbruck et al](https://link.springer.com/book/10.1007/978-3-642-58351-3)
 pub fn utc2jday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
-    // Calculate the MJD
     let (mjd, mjdfrac) = utc2mjday(utc_datetime)?;
 
     // Modify MJD to be JD
@@ -494,7 +493,6 @@ pub fn utc2mjday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
         return Err(DateError::DateTooEarly);
     }
 
-    // Cast inputs as f64
     let year = utc_datetime.year as f64;
     let month = utc_datetime.month as f64;
     let day = utc_datetime.day as f64;
@@ -513,7 +511,7 @@ pub fn utc2mjday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
         month_leap = month;
     }
 
-    // Account for leap days with B auxilary quantity
+    // Account for leap days with B auxiliary quantity
     let b_leap: f64 = floor(year_leap / 400.) - floor(year_leap / 100.) + floor(year_leap / 4.);
 
     // Calculate the modified Julian date
@@ -569,7 +567,6 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
         return Err(DateError::InvalidDayOfYear);
     }
 
-    // Check for leap year
     let is_leap = is_leap_year(year);
 
     // Days per month (non-leap year)
@@ -578,7 +575,6 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
     // Adjust February for leap year
     let max_days = if is_leap { 366 } else { 365 };
 
-    // Extract integer and fractional parts
     let day_int = floor(dayofyr) as i32;
 
     // Validate day of year doesn't exceed days in year (check integer part)
@@ -658,7 +654,6 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
         final_year += 1;
     }
 
-    // Store as DateTime
     let datetime = DateTime {
         year: final_year,
         month: final_month,
@@ -680,13 +675,20 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
 mod tests {
     use super::*;
 
-    /// Round seconds to microseconds and carry a rounded-up minute
+    /// A UTC time from its fields
     ///
-    /// # Panics
-    /// * If a carried field or the microseconds differ from the expected value
-    #[test]
-    fn test_round_to_microseconds() {
-        let dt = |year, month, day, hour, minute, second| DateTime {
+    /// # Arguments
+    /// * `year` - The year
+    /// * `month` - The month, 1 to 12
+    /// * `day` - The day of the month
+    /// * `hour` - The hour
+    /// * `minute` - The minute
+    /// * `second` - The second, with its fraction
+    ///
+    /// # Returns
+    /// * `datetime` - The time, not validated
+    fn dt(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: f64) -> DateTime {
+        DateTime {
             year,
             month,
             day,
@@ -694,7 +696,15 @@ mod tests {
             minute,
             second,
             timezone: Timezone::UTC,
-        };
+        }
+    }
+
+    /// Round seconds to microseconds and carry a rounded-up minute
+    ///
+    /// # Panics
+    /// * If a carried field or the microseconds differ from the expected value
+    #[test]
+    fn test_round_to_microseconds() {
         let cases = [
             // No carry
             (
@@ -770,15 +780,6 @@ mod tests {
     #[test]
     fn test_round_to_tle_epoch() {
         use crate::math::abs;
-        let dt = |year, month, day, hour, minute, second| DateTime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            timezone: Timezone::UTC,
-        };
         let cases = [
             // On the grid already: tick 50,000,000 is noon
             (dt(2024, 3, 1, 12, 0, 0.0), (2024, 3, 1, 12, 0, 0.0)),

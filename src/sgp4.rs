@@ -20,7 +20,8 @@ use crate::time::{DateError, DateTime, utc2jday};
 
 /// Simplified General Perturbations 4 (SGP4) parameters
 ///
-/// This struct contains the epoch parameters which are necessary to propagate the state vectors of a satellite with SGP4.
+/// The element set and everything SGP4 derives from it at initialization,
+/// ready to propagate.
 ///
 /// # Examples
 /// ```rust
@@ -124,8 +125,8 @@ pub(crate) struct Branches {
 
 /// Brouwer Mean Orbital Elements
 ///
-/// This struct contains the mean orbital elements of a TLE converted to Brouwer convention. TLEs report mean orbital elements
-/// in Kozai convention.
+/// The GP set's mean elements in Brouwer's convention. TLEs and OMMs give
+/// the mean motion in Kozai's.
 ///
 /// # Examples
 /// ```rust
@@ -181,7 +182,7 @@ pub struct BrouwerMeanElements {
 
 /// Atmospheric Drag Effects
 ///
-/// This struct contains the parameters necessary to account for the impacts of atmospheric drag on an orbit.
+/// Coefficients of SGP4's atmospheric drag terms, set at initialization.
 ///
 /// # Examples
 /// ```rust
@@ -242,7 +243,7 @@ pub struct AtmDragParams {
 
 /// Earth Zonal Harmonics
 ///
-/// This struct contains the parameters necessary to account for the impacts of Earth's zonal harmonics on an orbit.
+/// Secular rates from Earth's zonal harmonics, set at initialization.
 ///
 /// # Examples
 /// ```rust
@@ -277,7 +278,8 @@ pub struct EarthZonalParams {
 
 /// Solar and Lunar 3rd Body Effects
 ///
-/// This struct contains the parameters necessary to account for the impacts of the Sun and Moon on an orbit.
+/// Secular rates and periodic coefficients of one third body, the Sun or
+/// the Moon, set at initialization.
 ///
 /// # Examples
 /// ```rust
@@ -408,7 +410,7 @@ pub struct ThirdBodyParams {
 
 /// Half day resonance effects of Earth's gravity
 ///
-/// This struct contains the parameters necessary to account for the impacts of half day resonance effects on an orbit.
+/// Coefficients of the half day resonance integrator, set at initialization.
 ///
 /// # Examples
 /// ```rust
@@ -471,7 +473,7 @@ pub struct HalfDayResonanceParams {
 
 /// Whole day resonance effects of Earth's gravity
 ///
-/// This struct contains the parameters necessary to account for the impacts of whole day resonance effects on an orbit.
+/// Coefficients of the whole day resonance integrator, set at initialization.
 ///
 /// # Examples
 /// ```rust
@@ -784,7 +786,7 @@ pub(crate) fn init_sgp4_with_branches(
 ///
 /// # Returns
 /// * `branches` - The branch choices
-pub(crate) fn element_branches(brouwer0: &BrouwerMeanElements, hp: f64) -> Branches {
+fn element_branches(brouwer0: &BrouwerMeanElements, hp: f64) -> Branches {
     let (n0, e0, i0) = (brouwer0.n, brouwer0.e, brouwer0.i);
     let [band1, band2, band3] = HALF_DAY_BAND_E;
     let half_day_band = if e0 <= band1 {
@@ -878,13 +880,10 @@ fn initialize(
         None => element_branches(&brouwer0, perigee_height(&wgs_sgp4, &brouwer0)),
     };
 
-    // Initialize atmospheric drag parameters
     let atm_params = init_atm_effects(&wgs_sgp4, gp, &brouwer0, &branches);
 
-    // Initialize Earth zonal harmonics parameters
     let zonal_params = init_zonal_effects(&wgs_sgp4, &brouwer0);
 
-    // Check for deep space satellite
     let deep_space = branches.deep_space;
 
     // Lunar and solar gravity effects
@@ -920,7 +919,6 @@ fn initialize(
         );
     }
 
-    // Construct SGP4 propagator
     let sgp4 = Sgp4 {
         wgs: wgs_sgp4,
         gp: gp.clone(),
@@ -1039,7 +1037,6 @@ fn init_atm_effects(
     let d4 =
         2. / 3. * powi(brouwer0.a, 2) * powi(zeta, 3) * (221. * brouwer0.a + 31. * s) * powi(c1, 4);
 
-    // Store atmospheric drag parameters
     AtmDragParams {
         hp,
         q0,
@@ -1113,7 +1110,6 @@ fn init_zonal_effects(wgs: &Wgs, brouwer0: &BrouwerMeanElements) -> EarthZonalPa
         / (2. * powi(brouwer0.a, 4) * powi(brouwer0.beta, 8));
     let raan_dot = (raan_dot_1 + raan_dot_2 + raan_dot_3) * brouwer0.n;
 
-    // Store Earth zonal parameters
     EarthZonalParams {
         m_dot,
         omega_dot,
@@ -1166,16 +1162,16 @@ fn init_lunar_solar_effects(
     // Lunar perturbation coefficient \[rad/min\]
     let c_m = 4.7968065e-7;
 
-    // Lunar right ascension of the ascending node (RAAN) with respect to the ecliptic plane at epoch \[rad\]
+    // Lunar RAAN with respect to the ecliptic plane at epoch \[rad\]
     let raan_me0 = 4.5236020;
 
-    // Lunar right ascension of the ascending node (RAAN) with respect to the ecliptic plane time rate of change at epoch \[rad/day\]
+    // Rate of the lunar RAAN with respect to the ecliptic plane at epoch \[rad/day\]
     let raan_me0_dot = -9.2422029e-4;
 
     // Lunar longitude of perigee with respect to the ecliptic plane at epoch \[rad\]
     let u_me0 = 5.8351514;
 
-    // Lunar longitude of perigee with respect to the ecliptic plane time rate of change at epoch \[rad/day\]
+    // Rate of the lunar longitude of perigee with respect to the ecliptic plane \[rad/day\]
     let u_me0_dot = 0.0019443680;
 
     // Lunar mean anomaly at epoch \[rad\]
@@ -1365,8 +1361,8 @@ fn calc_lunar_solar_secular_rates(
 
     let m_x_dot = (-body.c * body.n / brouwer0.n) * (z1 + z3 - 14. - 6. * powi(brouwer0.e, 2));
 
-    // Neglect the RAAN rate within 3 deg of 0 or 180 deg inclination to avoid dividing by sin(i) (Vallado sgp4fix for 180 deg incl)
-
+    // Neglect the RAAN rate within 3 deg of 0 or 180 deg inclination, to avoid dividing
+    // by sin(i) (Vallado sgp4fix for 180 deg inclination)
     let mut raan_x_dot = 0.;
     if raan_rate {
         raan_x_dot = body.c * body.n / (2. * brouwer0.n * brouwer0.beta * sin_i0) * (z21 + z23);
@@ -1377,7 +1373,6 @@ fn calc_lunar_solar_secular_rates(
         omega_x_dot -= raan_x_dot * cos_i0;
     }
 
-    // Store the 3rd body parameters
     ThirdBodyParams {
         beta: beta_x,
         x1,
@@ -1543,7 +1538,7 @@ fn init_earth_gravity_resonance_halfday(
     let d5433 = 6. * powi(brouwer0.n, 2) / powi(brouwer0.a, 5) * (c54s54 * f543 * g533); // Typo in Hoots et al 2004
     let d4410 = 6. * powi(brouwer0.n, 2) / powi(brouwer0.a, 4) * (c44s44 * f441 * g410); // 2x typo in Hoots et al 2004
 
-    // Calculate the initial value for the auxilary variable lam0
+    // Calculate the initial value for the auxiliary variable lam0
     let theta_g = calc_theta_g(jd0, jdfrac0);
     let lam0 = rem_euclid(brouwer0.m + 2. * brouwer0.raan - 2. * theta_g, 2.0 * PI);
     let lam0_dot = zonal_params.m_dot
@@ -1552,7 +1547,6 @@ fn init_earth_gravity_resonance_halfday(
         + 2. * (lunar_params.raan_dot + solar_params.raan_dot)
         - 2. * RPTIM;
 
-    // Store resonance parameters
     HalfDayResonanceParams {
         theta_g,
         lam0,
@@ -1626,7 +1620,7 @@ fn init_earth_gravity_resonance_wholeday(
     let delta2 = (6. * powi(brouwer0.n, 2) / powi(brouwer0.a, 2)) * f220 * g200 * q22;
     let delta3 = (9. * powi(brouwer0.n, 2) / powi(brouwer0.a, 3)) * f330 * g300 * q33;
 
-    // Calculate the initial value for the auxilary variable lam0
+    // Calculate the initial value for the auxiliary variable lam0
     let theta_g = calc_theta_g(jd0, jdfrac0);
     let lam0 = brouwer0.m + brouwer0.raan + brouwer0.omega - theta_g;
     let lam0_dot_1 = zonal_params.m_dot
@@ -1637,7 +1631,6 @@ fn init_earth_gravity_resonance_wholeday(
         zonal_params.omega_dot + (lunar_params.omega_dot + solar_params.omega_dot) - RPTIM;
     let lam0_dot = lam0_dot_1 + lam0_dot_2;
 
-    // Store resonance parameters
     WholeDayResonanceParams {
         theta_g,
         lam0,
@@ -1737,14 +1730,12 @@ pub fn calc_theta_g(jd0: f64, jdfrac0: f64) -> f64 {
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
 pub fn sgp4_prop_datetime(sgp4: &Sgp4, datetime: &DateTime) -> Result<StateVector, Sgp4Error> {
-    // Convert datetime to Julian day format
     let (jd_prop, jdfrac_prop) = utc2jday(datetime).map_err(Sgp4Error::InvalidDateTime)?;
 
     // Get minutes since epoch. Subtract whole days and day-fractions separately
     // to avoid floating-point rounding errors
     let delta_t = ((jd_prop - sgp4.jd0) + (jdfrac_prop - sgp4.jdfrac0)) * 1440.;
 
-    // Propagate the state vector
     sgp4_prop_delta(sgp4, delta_t)
 }
 
@@ -1809,7 +1800,6 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
         return Err(Sgp4Error::InvalidDeltaT);
     }
 
-    // Create mutable variables for the orbital elements
     let mut m: f64;
     let mut omega: f64;
     let mut raan: f64;
@@ -1822,7 +1812,8 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     let omega_df = sgp4.brouwer0.omega + sgp4.zonal_params.omega_dot * delta_t;
     let raan_df = sgp4.brouwer0.raan + sgp4.zonal_params.raan_dot * delta_t;
 
-    // Neglect delta_omega and delta_m if deep space or perigee height is less than 220 km, or e <= 1e-4
+    // Neglect delta_omega and delta_m in deep space, below a 220 km perigee, or
+    // for e <= 1e-4
     let delta_omega: f64;
     let delta_m: f64;
     if sgp4.deep_space || sgp4.branches.simplified_drag || !sgp4.branches.c3_terms {
@@ -1860,73 +1851,30 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     // Account for the whole and half day resonance effects of Earth's gravity
     // Vallado dspace: +/-720 min Euler-Maclaurin steps (works for negative tsince)
     if sgp4.half_day_resonance {
-        let mut lami = sgp4.half_day_resonance_params.lam0;
-        let mut ni = sgp4.brouwer0.n;
-        let mut lami_dot: f64;
-        let mut ni_dot: f64;
-        let mut lami_ddot: f64;
-        let mut ni_ddot: f64;
-        let step = if delta_t >= 0.0 { 720.0 } else { -720.0 };
-        let em_steps = floor(delta_t / step) as i32;
-        let t_em = delta_t - em_steps as f64 * step;
-
-        (lami_dot, ni_dot, lami_ddot, ni_ddot) = half_day_euler_maclaurin_step(
-            lami,
-            ni,
-            sgp4.brouwer0.omega,
-            &sgp4.half_day_resonance_params,
+        let params = &sgp4.half_day_resonance_params;
+        let lami;
+        (lami, n) = integrate_resonance(
+            params.lam0,
+            sgp4.brouwer0.n,
+            delta_t,
+            |lami, ni, k, step| {
+                let omegai = if k == 0 {
+                    sgp4.brouwer0.omega
+                } else {
+                    sgp4.brouwer0.omega + sgp4.zonal_params.omega_dot * k as f64 * step
+                };
+                half_day_euler_maclaurin_step(lami, ni, omegai, params)
+            },
         );
-
-        for em_step in 0..em_steps {
-            // h^2/2 term uses |720|^2; linear term uses signed step (Vallado step2 = 259200)
-            lami += lami_dot * step + 0.5 * lami_ddot * 518400.;
-            ni += ni_dot * step + 0.5 * ni_ddot * 518400.;
-
-            let omegai =
-                sgp4.brouwer0.omega + sgp4.zonal_params.omega_dot * (em_step + 1) as f64 * step;
-            (lami_dot, ni_dot, lami_ddot, ni_ddot) =
-                half_day_euler_maclaurin_step(lami, ni, omegai, &sgp4.half_day_resonance_params);
-        }
-
-        lami = lami + (lami_dot * t_em) + (0.5 * lami_ddot * powi(t_em, 2));
-        ni = ni + (ni_dot * t_em) + (0.5 * ni_ddot * powi(t_em, 2));
-
-        let theta_t = rem_euclid(
-            sgp4.half_day_resonance_params.theta_g + RPTIM * delta_t,
-            2.0 * PI,
-        );
-        n = ni;
+        let theta_t = rem_euclid(params.theta_g + RPTIM * delta_t, 2.0 * PI);
         m = lami - 2. * raan + 2. * theta_t;
     } else if sgp4.whole_day_resonance {
-        let mut lami = sgp4.whole_day_resonance_params.lam0;
-        let mut ni = sgp4.brouwer0.n;
-        let mut lami_dot: f64;
-        let mut ni_dot: f64;
-        let mut lami_ddot: f64;
-        let mut ni_ddot: f64;
-        let step = if delta_t >= 0.0 { 720.0 } else { -720.0 };
-        let em_steps = floor(delta_t / step) as i32;
-        let t_em = delta_t - em_steps as f64 * step;
-
-        (lami_dot, ni_dot, lami_ddot, ni_ddot) =
-            whole_day_euler_maclaurin_step(lami, ni, &sgp4.whole_day_resonance_params);
-
-        for _ in 0..em_steps {
-            lami += lami_dot * step + 0.5 * lami_ddot * 518400.;
-            ni += ni_dot * step + 0.5 * ni_ddot * 518400.;
-
-            (lami_dot, ni_dot, lami_ddot, ni_ddot) =
-                whole_day_euler_maclaurin_step(lami, ni, &sgp4.whole_day_resonance_params);
-        }
-
-        lami = lami + (lami_dot * t_em) + (0.5 * lami_ddot * powi(t_em, 2));
-        ni = ni + (ni_dot * t_em) + (0.5 * ni_ddot * powi(t_em, 2));
-
-        let theta_t = rem_euclid(
-            sgp4.whole_day_resonance_params.theta_g + RPTIM * delta_t,
-            2.0 * PI,
-        );
-        n = ni;
+        let params = &sgp4.whole_day_resonance_params;
+        let lami;
+        (lami, n) = integrate_resonance(params.lam0, sgp4.brouwer0.n, delta_t, |lami, ni, _, _| {
+            whole_day_euler_maclaurin_step(lami, ni, params)
+        });
+        let theta_t = rem_euclid(params.theta_g + RPTIM * delta_t, 2.0 * PI);
         m = lami - raan - omega + theta_t;
     }
 
@@ -2099,7 +2047,8 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     let beta_update = sqrt(1. - powi(e, 2));
     let a30 = -sgp4.wgs.j3; // [Earth Radii^3]
     let axn = e * cos(omega);
-    // Vallado floor on 1 + cos(i) so retrograde equatorial orbits (i = 180 deg) do not divide by zero
+    // Vallado floor on 1 + cos(i), so retrograde equatorial orbits (i = 180 deg)
+    // don't divide by zero
     let mut one_plus_cos_i = 1. + cos(i);
     if abs(one_plus_cos_i) < 1.5e-12 {
         one_plus_cos_i = 1.5e-12;
@@ -2134,7 +2083,6 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
 
         e_omega += delta_e_omega;
 
-        // Verify convergence
         if abs(delta_e_omega) < 1e-12 {
             break;
         }
@@ -2216,21 +2164,63 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     })
 }
 
+/// Integrate a resonance's auxiliary longitude and mean motion
+///
+/// Vallado's dspace integrator: Euler-Maclaurin steps of 720 minutes toward
+/// `delta_t` (negative steps for a negative `delta_t`), then a partial step
+/// to it. The squared step of the full steps is 720^2 whatever the sign.
+///
+/// # Arguments
+/// * `lam0` - The auxiliary longitude at epoch
+/// * `n0` - The mean motion at epoch \[rad/min\]
+/// * `delta_t` - The time since epoch \[min\]
+/// * `rates` - The step's first and second derivatives
+///   (`lami_dot`, `ni_dot`, `lami_ddot`, `ni_ddot`) at the auxiliary
+///   longitude, the mean motion, the number of full steps taken and the
+///   signed step
+///
+/// # Returns
+/// * `(lami, ni)` - The auxiliary longitude and mean motion at `delta_t`
+///
+/// # References
+/// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
+fn integrate_resonance(
+    lam0: f64,
+    n0: f64,
+    delta_t: f64,
+    rates: impl Fn(f64, f64, i32, f64) -> (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let step = if delta_t >= 0.0 { 720.0 } else { -720.0 };
+    let em_steps = floor(delta_t / step) as i32;
+    let t_em = delta_t - em_steps as f64 * step;
+    let mut lami = lam0;
+    let mut ni = n0;
+    let (mut lami_dot, mut ni_dot, mut lami_ddot, mut ni_ddot) = rates(lami, ni, 0, step);
+    for em_step in 0..em_steps {
+        lami += lami_dot * step + 0.5 * lami_ddot * 518400.;
+        ni += ni_dot * step + 0.5 * ni_ddot * 518400.;
+        (lami_dot, ni_dot, lami_ddot, ni_ddot) = rates(lami, ni, em_step + 1, step);
+    }
+    lami = lami + (lami_dot * t_em) + (0.5 * lami_ddot * powi(t_em, 2));
+    ni = ni + (ni_dot * t_em) + (0.5 * ni_ddot * powi(t_em, 2));
+    (lami, ni)
+}
+
 /// Half day Euler-Maclaurin integration step
 ///
 /// Evaluates `lambda_dot`, `n_dot`, `lambda_ddot`, and `n_ddot` for one 12-hour resonance integrator step
 /// at the current auxiliary longitude, mean motion, and argument of perigee.
 ///
 /// # Arguments
-/// * `lami` - The auxilary variable at time i
+/// * `lami` - The auxiliary variable at time i
 /// * `ni` - The mean motion at time i
 /// * `omegai` - The argument of perigee at time i
 /// * `half_day_resonance_params` - The half day resonance parameters
 ///
 /// # Returns
-/// * `lami_dot` - The rate of change of the auxilary variable at time i+1
+/// * `lami_dot` - The rate of change of the auxiliary variable at time i+1
 /// * `ni_dot` - The rate of change of the mean motion at time i+1
-/// * `lami_ddot` - The 2nd derivative of the auxilary variable at time i+1
+/// * `lami_ddot` - The 2nd derivative of the auxiliary variable at time i+1
 /// * `ni_ddot` - The 2nd derivative of the mean motion at time i+1
 ///
 /// # References
@@ -2249,7 +2239,7 @@ fn half_day_euler_maclaurin_step(
     let g52 = 1.0508330;
     let g54 = 4.4108898;
 
-    // Calculate the rate of change of the auxilary variable
+    // Calculate the rate of change of the auxiliary variable
     let lami_dot = ni + half_day_resonance_params.lam0_dot;
 
     // Calculate the rate of change of the mean motion
@@ -2274,7 +2264,7 @@ fn half_day_euler_maclaurin_step(
         + ni_dot_5433
         + ni_dot_4410;
 
-    // Calculate the 2nd derivative of the auxilary variable
+    // Calculate the 2nd derivative of the auxiliary variable
     let lami_ddot = ni_dot;
 
     // Calculate the 2nd derivative of the mean motion
@@ -2309,14 +2299,14 @@ fn half_day_euler_maclaurin_step(
 /// at the current auxiliary longitude and mean motion.
 ///
 /// # Arguments
-/// * `lami` - The auxilary variable at time i
+/// * `lami` - The auxiliary variable at time i
 /// * `ni` - The mean motion at time i
 /// * `whole_day_resonance_params` - The whole day resonance parameters
 ///
 /// # Returns
-/// * `lami_dot` - The rate of change of the auxilary variable at time i+1
+/// * `lami_dot` - The rate of change of the auxiliary variable at time i+1
 /// * `ni_dot` - The rate of change of the mean motion at time i+1
-/// * `lami_ddot` - The 2nd derivative of the auxilary variable at time i+1
+/// * `lami_ddot` - The 2nd derivative of the auxiliary variable at time i+1
 /// * `ni_ddot` - The 2nd derivative of the mean motion at time i+1
 ///
 /// # References
@@ -2327,7 +2317,7 @@ fn whole_day_euler_maclaurin_step(
     ni: f64,
     whole_day_resonance_params: &WholeDayResonanceParams,
 ) -> (f64, f64, f64, f64) {
-    // Calculate the rate of change of the auxilary variable
+    // Calculate the rate of change of the auxiliary variable
     let lami_dot = ni + whole_day_resonance_params.lam0_dot;
 
     // Calculate the rate of change of the mean motion
@@ -2338,7 +2328,7 @@ fn whole_day_euler_maclaurin_step(
         whole_day_resonance_params.delta3 * sin(3. * (lami - whole_day_resonance_params.lam33));
     let ni_dot = ni_dot_1 + ni_dot_2 + ni_dot_3;
 
-    // Calculate the 2nd derivative of the auxilary variable
+    // Calculate the 2nd derivative of the auxiliary variable
     let lami_ddot = ni_dot;
 
     // Calculate the 2nd derivative of the mean motion

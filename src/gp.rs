@@ -309,9 +309,20 @@ impl core::error::Error for GpError {
 /// ```
 trait FromOmm: Sized {
     /// Default used when the OMM field is missing or empty
+    ///
+    /// # Returns
+    /// * `value` - The default value
     fn omm_default() -> Self;
 
     /// Parse a present, non-empty OMM field value
+    ///
+    /// # Arguments
+    /// * `field` - The OMM keyword, for the error
+    /// * `value` - The field's text
+    ///
+    /// # Returns
+    /// * `Ok(value)` - The parsed value
+    /// * `Err(GpError)` - If the text can't be parsed as this type
     fn from_omm(field: &str, value: &str) -> Result<Self, GpError>;
 }
 
@@ -456,7 +467,6 @@ const OMM_CSV_HEADERS: [&str; 17] = [
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<Sgp4, GpError> {
-    // Create mutable General Perturbation Element Set struct
     let mut gp = GenPerturbElementSet::default();
 
     // Extract the common name of the satellite from line 0
@@ -626,7 +636,6 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
         .parse()
         .map_err(|_| GpError::InvalidTleLine2)?;
 
-    // Initialize the SGP4 parameters
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
 
@@ -674,18 +683,15 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the string into lines, removing spaces
     let lines: Vec<&str> = tle_string
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
 
-    // Create the tles vector
     let mut sgp4s = Vec::new();
     let mut i = 0;
 
-    // Iterate through the lines building TLE structs when possible
     while i < lines.len() {
         // Find TLEs within the string, either 2 or 3 line entries
         if lines[i].starts_with('1') {
@@ -716,7 +722,6 @@ pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
             }
         }
     }
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -773,10 +778,8 @@ pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 #[cfg(feature = "std")]
 pub fn from_tle_file(file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the TLE file
     let tle_string = fs::read_to_string(file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse tle string into a vector of SGP4 structs
     from_tle_string(&tle_string)
 }
 
@@ -794,10 +797,8 @@ pub fn from_tle_file(file_path: &str) -> Result<Vec<Sgp4>, GpError> {
 /// # Returns
 /// * `checksum` - The checksum of the TLE line (integer 0-9)
 fn calc_checksum(line: &str) -> i32 {
-    // Initialize checksum to 0
     let mut checksum = 0;
 
-    // Loop through the line and calculate the checksum
     for c in line.chars().take(68) {
         match c {
             '0'..='9' => checksum += (c as u8 - b'0') as i32,
@@ -806,7 +807,6 @@ fn calc_checksum(line: &str) -> i32 {
         }
     }
 
-    // Calculate the checksum
     checksum %= 10;
 
     checksum
@@ -827,7 +827,6 @@ fn tle_checksum(line: &str) -> bool {
         return false;
     }
 
-    // Compare the checksum to the last character of the line
     let Ok(digit) = line[68..69].parse::<i32>() else {
         return false;
     };
@@ -903,10 +902,8 @@ fn parse_tle_catalog(field: &str) -> Option<i32> {
 /// # References
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 fn alpha5_digit(c: char) -> Option<i32> {
-    // Convert the character to uppercase to match the standard
     let c_upper = c.to_ascii_uppercase();
 
-    // Match the character to the corresponding integer value
     match c_upper {
         'A'..='H' => Some((c_upper as i32) - ('A' as i32) + 10),
         'J'..='N' => Some((c_upper as i32) - ('J' as i32) + 18),
@@ -930,7 +927,6 @@ fn alpha5_digit(c: char) -> Option<i32> {
 /// # References
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 fn alpha5_letter(digit: i32) -> Option<char> {
-    // Match the integer to the corresponding Alpha-5 character
     match digit {
         10..=17 => Some((b'A' + (digit as u8 - 10)) as char),
         18..=22 => Some((b'J' + (digit as u8 - 18)) as char),
@@ -1052,7 +1048,6 @@ fn format_tle_epoch(epoch: &DateTime) -> Result<String, GpError> {
     // TLE years are stored modulo 100
     let two_digit_year = ((epoch.year % 100) + 100) % 100;
 
-    // Check for leap year
     let is_leap = (epoch.year % 4 == 0 && epoch.year % 100 != 0) || (epoch.year % 400 == 0);
 
     // Days per month (non-leap year)
@@ -1413,7 +1408,6 @@ fn gp_to_tle(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
-    // Serialize each element set as one TLE
     let mut records = String::new();
     for sgp4 in sgp4s {
         records.push_str(&gp_to_tle(&sgp4.gp)?);
@@ -1479,7 +1473,6 @@ pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 #[cfg(feature = "std")]
 pub fn to_tle_file(sgp4s: &[Sgp4], tle_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the TLE file
     let tle_string = to_tle_string(sgp4s)?;
     fs::write(tle_file_path, tle_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -1630,7 +1623,6 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -1697,30 +1689,10 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "std")]
 pub fn from_omm_kvn_file(omm_kvn_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM KVN file
     let omm_kvn_string =
         fs::read_to_string(omm_kvn_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_kvn_string(&omm_kvn_string)
-}
-
-/// Parse a KVN field from OMM record lines
-///
-/// Search the provided lines for a key-value entry matching the given field
-/// name. Missing or empty fields return a type-specific default: 0 for numbers
-/// and an empty string for strings. Classification defaults to U.
-///
-/// # Arguments
-/// * `lines` - The KVN lines of one OMM record
-/// * `field` - The KVN keyword to look up
-///
-/// # Returns
-/// * `Ok(T)` - The parsed value as the requested type
-/// * `Err(GpError)` - If a present field cannot be parsed
-#[cfg(test)]
-fn kvn_parse<T: FromOmm>(lines: &[&str], field: &str) -> Result<T, GpError> {
-    omm_typed_value(kvn_lookup(lines, field), field)
 }
 
 /// Look up a KVN keyword and return the cleaned value, if present
@@ -1733,7 +1705,6 @@ fn kvn_parse<T: FromOmm>(lines: &[&str], field: &str) -> Result<T, GpError> {
 /// * `Some(value)` - The cleaned field value
 /// * `None` - If the field is not present
 fn kvn_lookup(lines: &[&str], field: &str) -> Option<String> {
-    // Search each line for a matching KVN keyword
     for line in lines {
         let line = line.trim();
 
@@ -1742,7 +1713,6 @@ fn kvn_lookup(lines: &[&str], field: &str) -> Option<String> {
             continue;
         }
 
-        // Split KEY = VALUE
         let Some((keyword, value)) = line.split_once('=') else {
             continue;
         };
@@ -1791,7 +1761,6 @@ fn sgp4_from_omm_lookup<F>(lookup: F) -> Result<Sgp4, GpError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    // Create a General Perturbation Element Set struct
     let gp = GenPerturbElementSet {
         common_name: omm_typed_value(lookup("OBJECT_NAME"), "OBJECT_NAME")?,
         satellite_catalog_number: omm_typed_value(lookup("NORAD_CAT_ID"), "NORAD_CAT_ID")?,
@@ -1822,7 +1791,6 @@ where
         tle_checksum_valid: None,
     };
 
-    // Initialize the SGP4 parameters
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
 
@@ -2156,7 +2124,6 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
-    // Serialize each element set as one KVN record
     let mut records = String::new();
     for sgp4 in sgp4s {
         records.push_str(&gp_to_omm_kvn(&sgp4.gp)?);
@@ -2231,7 +2198,6 @@ pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "std")]
 pub fn to_omm_kvn_file(sgp4s: &[Sgp4], omm_kvn_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the KVN file
     let omm_kvn_string = to_omm_kvn_string(sgp4s)?;
     fs::write(omm_kvn_file_path, omm_kvn_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -2342,7 +2308,6 @@ fn xml_omm_fields(omm: Node) -> BTreeMap<String, String> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "xml")]
 pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the XML document
     let doc = Document::parse(omm_xml_string).map_err(|_| GpError::InvalidOmmXml)?;
 
     // Each omm element is one GP record
@@ -2360,7 +2325,6 @@ pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -2434,11 +2398,9 @@ pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(all(feature = "xml", feature = "std"))]
 pub fn from_omm_xml_file(omm_xml_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM XML file
     let omm_xml_string =
         fs::read_to_string(omm_xml_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_xml_string(&omm_xml_string)
 }
 
@@ -2745,7 +2707,6 @@ pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(all(feature = "xml", feature = "std"))]
 pub fn to_omm_xml_file(sgp4s: &[Sgp4], omm_xml_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the XML file
     let omm_xml_string = to_omm_xml_string(sgp4s)?;
     fs::write(omm_xml_file_path, omm_xml_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -2829,7 +2790,6 @@ fn sgp4_from_json_record(record: &Value) -> Result<Sgp4, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "json")]
 pub fn from_omm_json_string(omm_json_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the JSON document
     let value: Value =
         serde_json::from_str(omm_json_string).map_err(|_| GpError::InvalidOmmJson)?;
 
@@ -2847,7 +2807,6 @@ pub fn from_omm_json_string(omm_json_string: &str) -> Result<Vec<Sgp4>, GpError>
         _ => return Err(GpError::InvalidOmmJson),
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -2954,11 +2913,9 @@ fn json_omm_fields(record: &Value) -> Result<BTreeMap<String, String>, GpError> 
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(all(feature = "json", feature = "std"))]
 pub fn from_omm_json_file(omm_json_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM JSON file
     let omm_json_string =
         fs::read_to_string(omm_json_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_json_string(&omm_json_string)
 }
 
@@ -3154,7 +3111,6 @@ pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
         return Ok("[]\n".to_string());
     }
 
-    // Serialize each element set as one JSON object
     let mut objects = Vec::new();
     for sgp4 in sgp4s {
         objects.push(gp_to_omm_json(&sgp4.gp)?);
@@ -3231,7 +3187,6 @@ pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(all(feature = "json", feature = "std"))]
 pub fn to_omm_json_file(sgp4s: &[Sgp4], omm_json_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the JSON file
     let omm_json_string = to_omm_json_string(sgp4s)?;
     fs::write(omm_json_file_path, omm_json_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -3317,7 +3272,6 @@ pub fn from_omm_csv_string(omm_csv_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4_from_csv_record(&headers, &record)?);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -3400,11 +3354,9 @@ fn csv_omm_fields(headers: &[String], record: &csv::StringRecord) -> BTreeMap<St
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "csv")]
 pub fn from_omm_csv_file(omm_csv_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM CSV file
     let omm_csv_string =
         fs::read_to_string(omm_csv_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_csv_string(&omm_csv_string)
 }
 
@@ -3575,7 +3527,6 @@ pub fn to_omm_csv_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "csv")]
 pub fn to_omm_csv_file(sgp4s: &[Sgp4], omm_csv_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the CSV file
     let omm_csv_string = to_omm_csv_string(sgp4s)?;
     fs::write(omm_csv_file_path, omm_csv_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -3599,7 +3550,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         s = &s[..s.len() - 1];
     }
 
-    // Split date and time
     let (date, time) = if let Some((date, time)) = s.split_once('T') {
         (date, time)
     } else if let Some((date, time)) = s.split_once(' ') {
@@ -3614,7 +3564,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         return Err(GpError::InvalidOmmEpoch);
     }
 
-    // Parse calendar date
     let year = date_parts[0]
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
@@ -3625,7 +3574,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
 
-    // Parse clock time
     let hour = time_parts[0]
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
@@ -5312,11 +5260,18 @@ ISS (ZARYA)
         let lines: [&str; 0] = [];
 
         // Parse missing fields
-        let name: String = kvn_parse(&lines, "OBJECT_NAME").unwrap();
-        let catalog: i32 = kvn_parse(&lines, "NORAD_CAT_ID").unwrap();
-        let rev: i64 = kvn_parse(&lines, "REV_AT_EPOCH").unwrap();
-        let motion: f64 = kvn_parse(&lines, "MEAN_MOTION").unwrap();
-        let class: char = kvn_parse(&lines, "CLASSIFICATION_TYPE").unwrap();
+        let name: String =
+            omm_typed_value(kvn_lookup(&lines, "OBJECT_NAME"), "OBJECT_NAME").unwrap();
+        let catalog: i32 =
+            omm_typed_value(kvn_lookup(&lines, "NORAD_CAT_ID"), "NORAD_CAT_ID").unwrap();
+        let rev: i64 = omm_typed_value(kvn_lookup(&lines, "REV_AT_EPOCH"), "REV_AT_EPOCH").unwrap();
+        let motion: f64 =
+            omm_typed_value(kvn_lookup(&lines, "MEAN_MOTION"), "MEAN_MOTION").unwrap();
+        let class: char = omm_typed_value(
+            kvn_lookup(&lines, "CLASSIFICATION_TYPE"),
+            "CLASSIFICATION_TYPE",
+        )
+        .unwrap();
 
         // Assert numeric fields default to 0, strings to empty, classification to U
         assert_eq!(name, "");

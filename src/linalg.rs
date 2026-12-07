@@ -291,7 +291,7 @@ pub(crate) fn damped_step<const N: usize>(svd: &Svd<N>, c: &[f64; N], mu: f64) -
 /// # Returns
 /// * `Some(l)` - The lower-triangular factor
 /// * `None` - If `a` isn't positive definite or holds a non-finite value
-// The fit factors its noise by QR (decision on the noise model); the solver
+// The fit factors its noise by QR, not Cholesky; the solver
 // tests keep Cholesky for their normal-equations comparison
 #[cfg(test)]
 pub(crate) fn cholesky<const N: usize>(a: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {

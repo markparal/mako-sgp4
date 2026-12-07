@@ -232,7 +232,6 @@ pub const WGS84: Wgs = Wgs {
 /// assert!((theta_rad - PI / 2.0).abs() < 1e-12);
 /// ```
 pub fn deg2rad(theta: f64) -> f64 {
-    // Convert to radians
     PI / 180. * theta
 }
 
@@ -261,7 +260,6 @@ pub fn deg2rad(theta: f64) -> f64 {
 /// # References
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 pub fn calc_period(a: f64, mu: f64) -> f64 {
-    // Calculate time period in minutes
     2. * PI * sqrt(powi(a, 3) / mu) / 60.
 }
 

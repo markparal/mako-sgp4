@@ -293,7 +293,7 @@ pub struct FitResidual {
 /// date, the measurement in TEME, and a factor of the measurement noise (all
 /// zero without noise).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CheckedObservation {
+struct CheckedObservation {
     /// Time as given, used as the epoch of a starting candidate built here
     pub datetime: DateTime,
 
@@ -322,7 +322,7 @@ pub(crate) struct CheckedObservation {
 /// - D. A. Danielson et al., *Semianalytic Satellite Theory*, NPS-MA-95-002, 1995, Section 2.1
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct EquinoctialElements {
+struct EquinoctialElements {
     /// Mean motion \[rad/min\]
     pub n: f64,
 
@@ -347,7 +347,7 @@ pub(crate) struct EquinoctialElements {
 /// Angles are in degrees in [0, 360) and the mean motion in revolutions per
 /// day, as [`crate::GenPerturbElementSet`] stores them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ClassicalElements {
+struct ClassicalElements {
     /// Mean motion \[revs/day\]
     pub mean_motion: f64,
 
@@ -372,7 +372,7 @@ pub(crate) struct ClassicalElements {
 /// Mean elements whose SGP4 state at their epoch reproduces a target state,
 /// with the propagator built from them.
 #[derive(Clone)]
-pub(crate) struct FixedPoint {
+struct FixedPoint {
     /// Mean equinoctial elements at the epoch, n the Kozai mean motion
     pub elements: EquinoctialElements,
 
@@ -391,7 +391,7 @@ pub(crate) struct FixedPoint {
 /// A full state, or a state from a triple of positions, carried to the fit
 /// epoch by the fixed-point loop.
 #[derive(Clone)]
-pub(crate) struct Candidate {
+struct Candidate {
     /// Elements and propagator at the fit epoch
     pub guess: FixedPoint,
 
@@ -410,10 +410,10 @@ pub(crate) struct Candidate {
 /// Starting point of the Levenberg-Marquardt fit
 ///
 /// The result of algorithm steps 2 and 3 of the fit plan, except the
-/// pre-screen of step 2.7 ([`pre_screen`]): the starting elements, B*0, the held branches, and the
-/// noise model fixed for the fit.
+/// pre-screen of step 2.7 ([`pre_screen`]): the starting elements, B*0, the
+/// held branches, and the noise model fixed for the fit.
 #[derive(Clone)]
-pub(crate) struct StartingGuess {
+struct StartingGuess {
     /// Mean equinoctial elements at the fit epoch, n the Kozai mean motion
     pub elements: EquinoctialElements,
 
@@ -457,7 +457,7 @@ pub(crate) struct StartingGuess {
 /// the epoch, the retrograde factor, the branch choices the run holds, and the
 /// B* prior. The unknowns are x = (n, a_f, a_g, chi, psi, lambda, B*),
 /// equation 1 of the fit plan, with n the Kozai mean motion in rad/min.
-pub(crate) struct LmProblem<'a> {
+struct LmProblem<'a> {
     /// The checked observations, in input order
     pub observations: &'a [CheckedObservation],
 
@@ -494,7 +494,7 @@ pub(crate) struct LmProblem<'a> {
 /// damped step, the Gauss-Newton test step and the gradient come from these
 /// factors, so a rejected step costs no new factorization.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Linearization {
+struct Linearization {
     /// SVD of the triangular factor R of A~
     pub svd: Svd<7>,
 
@@ -515,7 +515,7 @@ pub(crate) struct Linearization {
 /// back at an active edge's target, a hair off the edge, can raise it, by a
 /// negligible amount.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LmRun {
+struct LmRun {
     /// Unknowns x = (n, a_f, a_g, chi, psi, lambda, B*) of the last accepted
     /// iterate, n in rad/min and B* in 1/ER
     pub x: [f64; 7],
@@ -548,7 +548,7 @@ pub(crate) struct LmRun {
 /// The run slides along the edge, on its own side, until the Gauss-Newton
 /// step leaves it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ActiveEdge {
+struct ActiveEdge {
     /// The edge
     pub edge: Edge,
 
@@ -560,7 +560,7 @@ pub(crate) struct ActiveEdge {
 ///
 /// In the column-scaled unknowns y = D*x of the linearization.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct EdgeRow {
+struct EdgeRow {
     /// Gradient of the edge function with respect to y
     pub gradient: [f64; 7],
 
@@ -577,7 +577,7 @@ pub(crate) struct EdgeRow {
 /// gradients factored as G = Q*R, the minimum-norm move onto the targets, and
 /// the SVD of S*V^T*P, P = I - Q*Q^T, with the right-hand sides it needs.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct EdgeSolve {
+struct EdgeSolve {
     /// Orthonormal basis of the active edge gradients, one vector per edge
     pub q: Vec<[f64; 7]>,
 
@@ -600,7 +600,7 @@ pub(crate) struct EdgeSolve {
 
 /// Edges near the result of a run, and the linearization data to cross them
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct EdgeScan {
+struct EdgeScan {
     /// Live edges the run is held against or within [`EDGE_TRIGGER`] sigmas
     /// of, nearest first
     pub edges: Vec<Edge>,
@@ -620,7 +620,7 @@ pub(crate) struct EdgeScan {
 /// The run with the lowest cost, the branch choices it held, and the
 /// Jacobian builds of every run.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SideFit {
+struct SideFit {
     /// The chosen run
     pub run: LmRun,
 
@@ -636,7 +636,7 @@ pub(crate) struct SideFit {
 /// The chosen fit, the observations it leaves out, and the Jacobian builds
 /// of every fit, the first included.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct OutlierFit {
+struct OutlierFit {
     /// The chosen fit
     pub fit: SideFit,
 
@@ -849,7 +849,7 @@ pub enum FitError {
 // cost an allocation per observation for no real saving
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum CheckedMeasurement {
+enum CheckedMeasurement {
     /// Full state
     State {
         /// Position \[km\]
@@ -883,7 +883,7 @@ pub(crate) enum CheckedMeasurement {
 // cost an allocation per observation for no real saving
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum NoiseFactor {
+enum NoiseFactor {
     /// Full state, 6 x 6 \[km, km/s\]
     State([[f64; 6]; 6]),
 
@@ -896,7 +896,7 @@ pub(crate) enum NoiseFactor {
 /// Only `Converged` is a solution; every other status keeps the last accepted
 /// iterate as the best so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LmStatus {
+enum LmStatus {
     /// The Gauss-Newton step passed the step test (equation 7)
     Converged,
 
@@ -921,7 +921,7 @@ pub(crate) enum LmStatus {
 
 /// Direction of a finite difference
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Difference {
+enum Difference {
     /// Central, from the points at -h and +h
     Central,
 
@@ -938,7 +938,7 @@ pub(crate) enum Difference {
 /// side, from the same Brouwer quantities SGP4 tests ([`edge_value`]). An
 /// edge is live where crossing it changes the model ([`edge_live`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Edge {
+enum Edge {
     /// Deep space: period minus 225 minutes
     DeepSpace,
 
@@ -1495,10 +1495,9 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// `opts.max_rejected_fraction` of the observations are rejected, and the
 /// rest must still hold a full state or 3 distinct position times. Rejected
 /// observations keep their residuals but leave the cost, the RMS values and
-/// the degrees of freedom. The epoch is
-/// `opts.epoch` or the latest observation time, rounded to the TLE epoch
-/// resolution (1e-8 day), so the result can be written as a TLE or OMM
-/// without moving the orbit.
+/// the degrees of freedom. The epoch is `opts.epoch` or the latest
+/// observation time, rounded to the TLE epoch resolution (1e-8 day), so the
+/// result can be written as a TLE or OMM without moving the orbit.
 ///
 /// Residuals and RMS values come from the returned `sgp4`, so they describe
 /// exactly what is propagated. The covariance is the formal least-squares
@@ -1642,7 +1641,7 @@ pub fn fit_gp(observations: &[FitObservation], opts: &FitOptions) -> Result<FitR
 /// * [`FitError::InvalidObservation`] - If an observation is invalid
 /// * [`FitError::TooFewObservations`] - If there is no full state and fewer
 ///   than 3 distinct position times
-pub(crate) fn validate_input(
+fn validate_input(
     observations: &[FitObservation],
     opts: &FitOptions,
 ) -> Result<Vec<CheckedObservation>, FitError> {
@@ -1671,7 +1670,7 @@ pub(crate) fn validate_input(
 /// # Errors
 /// * [`FitError::InvalidOptions`] - Naming the first invalid field.
 ///   `initial_damping` at or above `max_damping` names `max_damping`
-pub(crate) fn validate_options(opts: &FitOptions) -> Result<(), FitError> {
+fn validate_options(opts: &FitOptions) -> Result<(), FitError> {
     let fraction = opts.max_rejected_fraction;
     let checks: [(bool, &'static str); 10] = [
         (!is_positive(opts.bstar_prior_width), "bstar_prior_width"),
@@ -1711,10 +1710,10 @@ pub(crate) fn validate_options(opts: &FitOptions) -> Result<(), FitError> {
 /// The time must convert to a Julian date, the position and any velocity
 /// must be finite, and any measurement noise must pass
 /// [`checked_variance`] and [`checked_noise_factor`]; a sigma form is checked
-/// and factored as the equivalent diagonal covariance. There is no range check on
-/// magnitudes. The measurement is matched on its frame and the time on its
-/// time scale exhaustively, so a new frame or scale forces a conversion
-/// decision here.
+/// and factored as the equivalent diagonal covariance. There is no range
+/// check on magnitudes. The measurement is matched on its frame and the time
+/// on its time scale exhaustively, so a new frame or scale forces a
+/// conversion decision here.
 ///
 /// # Arguments
 /// * `index` - The observation's input index, reported on failure
@@ -1726,7 +1725,7 @@ pub(crate) fn validate_options(opts: &FitOptions) -> Result<(), FitError> {
 ///
 /// # Errors
 /// * [`FitError::InvalidObservation`] - With `index`, if any check fails
-pub(crate) fn validate_observation(
+fn validate_observation(
     index: usize,
     obs: &FitObservation,
 ) -> Result<CheckedObservation, FitError> {
@@ -1809,7 +1808,7 @@ pub(crate) fn validate_observation(
 /// # Errors
 /// * [`FitError::TooFewObservations`] - If there is no full state and fewer
 ///   than 3 distinct position times
-pub(crate) fn check_observation_count(observations: &[CheckedObservation]) -> Result<(), FitError> {
+fn check_observation_count(observations: &[CheckedObservation]) -> Result<(), FitError> {
     if enough_observations(observations) {
         Ok(())
     } else {
@@ -1859,7 +1858,7 @@ fn enough_observations<'a>(observations: impl IntoIterator<Item = &'a CheckedObs
 /// * `Some(variance)` - sigma^2, if sigma is finite, at least 0, and its
 ///   square is finite
 /// * `None` - Otherwise
-pub(crate) fn checked_variance(sigma: f64) -> Option<f64> {
+fn checked_variance(sigma: f64) -> Option<f64> {
     let variance = sigma * sigma;
     (sigma.is_finite() && sigma >= 0.0 && variance.is_finite()).then_some(variance)
 }
@@ -1896,7 +1895,7 @@ pub(crate) fn checked_variance(sigma: f64) -> Option<f64> {
 ///
 /// # Panics
 /// * If N is not a multiple of 3
-pub(crate) fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {
+fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {
     assert!(N % 3 == 0, "covariance size must be a multiple of 3");
     if cov.iter().flatten().any(|x| !x.is_finite()) {
         return None;
@@ -1981,7 +1980,7 @@ pub(crate) fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Optio
 ///
 /// # Panics
 /// * In debug builds, if `n0` is not finite and positive
-pub(crate) fn noise_factor(measurement: &CheckedMeasurement, n0: f64) -> NoiseFactor {
+fn noise_factor(measurement: &CheckedMeasurement, n0: f64) -> NoiseFactor {
     debug_assert!(n0.is_finite() && n0 > 0.0, "n0 must be finite and positive");
     let sigma_v = n0 / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
     match measurement {
@@ -2010,7 +2009,7 @@ pub(crate) fn noise_factor(measurement: &CheckedMeasurement, n0: f64) -> NoiseFa
 ///
 /// # Panics
 /// * In debug builds, if `n0` is not finite and positive
-pub(crate) fn noise_factors(observations: &[CheckedObservation], n0: f64) -> Vec<NoiseFactor> {
+fn noise_factors(observations: &[CheckedObservation], n0: f64) -> Vec<NoiseFactor> {
     observations
         .iter()
         .map(|obs| noise_factor(&obs.measurement, n0))
@@ -2029,7 +2028,7 @@ pub(crate) fn noise_factors(observations: &[CheckedObservation], n0: f64) -> Vec
 ///
 /// # Returns
 /// * `rho` - The normalized residual
-pub(crate) fn normalized_residual<const N: usize>(l: &[[f64; N]; N], y: &[f64; N]) -> f64 {
+fn normalized_residual<const N: usize>(l: &[[f64; N]; N], y: &[f64; N]) -> f64 {
     let w = solve_lower(l, y);
     sqrt(w.iter().map(|x| x * x).sum::<f64>() / N as f64)
 }
@@ -2097,73 +2096,10 @@ fn stacked_factor<const N: usize>(f: &[[f64; N]; N], m: &[f64; N]) -> [[f64; N];
 /// # Returns
 /// * `Some((jd, frac))` - The Julian day and day fraction from [`crate::utc2jday`]
 /// * `None` - If the time is not a valid date
-pub(crate) fn julian_date(datetime: &DateTime) -> Option<(f64, f64)> {
+fn julian_date(datetime: &DateTime) -> Option<(f64, f64)> {
     match datetime.timezone {
         Timezone::UTC => utc2jday(datetime).ok(),
     }
-}
-
-/// Retrograde factor for an inclination
-///
-/// The equinoctial node vector is singular at one inclination: i = 180 degrees
-/// for f_r = +1 and i = 0 for f_r = -1. Choosing f_r = +1 up to 90 degrees and
-/// -1 above keeps every orbit at least 90 degrees from its singularity.
-///
-/// # Arguments
-/// * `inclination` - The inclination \[rad\]
-///
-/// # Returns
-/// * `f_r` - +1.0 for an inclination up to 90 degrees, -1.0 above
-// The fit takes f_r from a state ([`state_retrograde_factor`]); the tests
-// build equinoctial elements from classical ones
-#[cfg(test)]
-pub(crate) fn retrograde_factor(inclination: f64) -> f64 {
-    if inclination <= PI / 2.0 { 1.0 } else { -1.0 }
-}
-
-/// Convert classical elements to equinoctial elements
-///
-/// Chooses the retrograde factor from the inclination with
-/// [`retrograde_factor`].
-///
-/// # Arguments
-/// * `classical` - The classical elements, in GP units
-///
-/// # Returns
-/// * `(elements, f_r)` - The equinoctial elements and the retrograde factor
-///   they use
-// The fit starts from states, not classical elements; the tests use it to
-// build truths and check the round trip of equation 9
-#[cfg(test)]
-pub(crate) fn classical_to_equinoctial(
-    classical: &ClassicalElements,
-) -> (EquinoctialElements, f64) {
-    let deg = PI / 180.0;
-    let i = classical.inclination * deg;
-    let raan = classical.right_ascension_of_ascending_node * deg;
-    let argp = classical.argument_of_perigee * deg;
-    let ma = classical.mean_anomaly * deg;
-    let f_r = retrograde_factor(i);
-
-    // tan(i/2) = sin(i)/(1 + cos(i)), and its reciprocal sin(i)/(1 - cos(i)),
-    // stay finite at both ends of the range
-    let tan_half = if f_r > 0.0 {
-        sin(i) / (1.0 + cos(i))
-    } else {
-        sin(i) / (1.0 - cos(i))
-    };
-    let lon_peri = argp + f_r * raan;
-    let e = classical.eccentricity;
-
-    let elements = EquinoctialElements {
-        n: classical.mean_motion * 2.0 * PI / MINUTES_PER_DAY,
-        a_f: e * cos(lon_peri),
-        a_g: e * sin(lon_peri),
-        chi: tan_half * sin(raan),
-        psi: tan_half * cos(raan),
-        lambda: rem_euclid(ma + lon_peri, 2.0 * PI),
-    };
-    (elements, f_r)
 }
 
 /// Convert equinoctial elements to classical elements
@@ -2182,10 +2118,7 @@ pub(crate) fn classical_to_equinoctial(
 /// # Returns
 /// * `classical` - The classical elements, angles in degrees in [0, 360) and
 ///   mean motion in revolutions per day
-pub(crate) fn equinoctial_to_classical(
-    elements: &EquinoctialElements,
-    f_r: f64,
-) -> ClassicalElements {
+fn equinoctial_to_classical(elements: &EquinoctialElements, f_r: f64) -> ClassicalElements {
     let e = sqrt(elements.a_f * elements.a_f + elements.a_g * elements.a_g);
 
     // Node and inclination from the node vector; atan2 of two zeros is not
@@ -2233,7 +2166,7 @@ pub(crate) fn equinoctial_to_classical(
 ///
 /// # Returns
 /// * `f_r` - +1.0 for a prograde or polar orbit, -1.0 for a retrograde one
-pub(crate) fn state_retrograde_factor(r: &[f64; 3], v: &[f64; 3]) -> f64 {
+fn state_retrograde_factor(r: &[f64; 3], v: &[f64; 3]) -> f64 {
     if cross(r, v)[2] >= 0.0 { 1.0 } else { -1.0 }
 }
 
@@ -2262,7 +2195,7 @@ pub(crate) fn state_retrograde_factor(r: &[f64; 3], v: &[f64; 3]) -> f64 {
 /// - R. A. Broucke and P. J. Cefola, "On the Equinoctial Orbit Elements,"
 ///   *Celestial Mechanics* 5, 1972
 /// - D. A. Danielson et al., *Semianalytic Satellite Theory*, NPS-MA-95-002, 1995, Section 2.1
-pub(crate) fn state_to_equinoctial(
+fn state_to_equinoctial(
     r: &[f64; 3],
     v: &[f64; 3],
     mu: f64,
@@ -2352,7 +2285,7 @@ pub(crate) fn state_to_equinoctial(
 ///
 /// # Returns
 /// * `tau` - Minutes from the epoch to the time, negative before the epoch \[min\]
-pub(crate) fn minutes_since_epoch(epoch: (f64, f64), time: (f64, f64)) -> f64 {
+fn minutes_since_epoch(epoch: (f64, f64), time: (f64, f64)) -> f64 {
     ((time.0 - epoch.0) + (time.1 - epoch.1)) * MINUTES_PER_DAY
 }
 
@@ -2367,7 +2300,7 @@ pub(crate) fn minutes_since_epoch(epoch: (f64, f64), time: (f64, f64)) -> f64 {
 /// # Returns
 /// * `Some(index)` - The index of the latest time
 /// * `None` - If `times` is empty
-pub(crate) fn latest_time_index(times: &[(f64, f64)]) -> Option<usize> {
+fn latest_time_index(times: &[(f64, f64)]) -> Option<usize> {
     let mut latest: Option<usize> = None;
     for (index, time) in times.iter().enumerate() {
         match latest {
@@ -2395,10 +2328,7 @@ pub(crate) fn latest_time_index(times: &[(f64, f64)]) -> Option<usize> {
 /// * `Some(epoch)` - The fit epoch, on the TLE grid
 /// * `None` - If there are no observations and no user epoch, a time can't be
 ///   converted to a Julian date, or rounding overflows the year
-pub(crate) fn fit_epoch(
-    observation_times: &[DateTime],
-    epoch: Option<&DateTime>,
-) -> Option<DateTime> {
+fn fit_epoch(observation_times: &[DateTime], epoch: Option<&DateTime>) -> Option<DateTime> {
     let chosen = match epoch {
         Some(user) => *user,
         None => {
@@ -2423,8 +2353,8 @@ pub(crate) fn fit_epoch(
 /// observation wins; on an exact tie the one whose source is nearer the
 /// epoch wins. A candidate SGP4 fails on at most observation times is dropped
 /// before n0 is set, since its median would be infinite whatever the weights.
-/// The mode flags and retrograde factor are recorded from the winner at the
-/// fit epoch.
+/// The branch choices and retrograde factor are recorded from the winner at
+/// the fit epoch.
 ///
 /// # Arguments
 /// * `observations` - The checked observations
@@ -2439,7 +2369,7 @@ pub(crate) fn fit_epoch(
 ///   it to the epoch, or the epoch is not a valid date
 /// * [`FitError::StartingGuessFailed`] - If the fixed-point loop fails on the
 ///   initial GP set's state, or no usable candidate can be built from the data
-pub(crate) fn starting_guess(
+fn starting_guess(
     observations: &[CheckedObservation],
     epoch: &DateTime,
     opts: &FitOptions,
@@ -2526,7 +2456,7 @@ pub(crate) fn starting_guess(
 ///
 /// # Returns
 /// * `bstar0` - B*0 \[1/ER\]
-pub(crate) fn prior_center(opts: &FitOptions) -> f64 {
+fn prior_center(opts: &FitOptions) -> f64 {
     opts.bstar_prior_center
         .or(opts.initial_guess.as_ref().map(|gp| gp.bstar))
         .unwrap_or(0.0)
@@ -2545,7 +2475,7 @@ pub(crate) fn prior_center(opts: &FitOptions) -> f64 {
 ///
 /// # Returns
 /// * `gp` - The element set
-pub(crate) fn element_set(
+fn element_set(
     elements: &EquinoctialElements,
     f_r: f64,
     bstar: f64,
@@ -2587,9 +2517,9 @@ pub(crate) fn element_set(
 /// SGP4 can't evaluate, and doubles back toward 1 after one that does. When
 /// J is singular, or s falls below [`FIXED_POINT_MIN_STEP_SCALE`] after J has
 /// been updated, J is reset to I and s to 1, so a secant taken across an SGP4
-/// branch switch can't stall the loop; while J is still I, s keeps halving. After [`FIXED_POINT_MAX_TRIALS`] trials the iterate with the
-/// smallest q is kept. Each iterate uses whatever SGP4 branch its own elements
-/// select.
+/// branch switch can't stall the loop; while J is still I, s keeps halving.
+/// After [`FIXED_POINT_MAX_TRIALS`] trials the iterate with the smallest q is
+/// kept. Each iterate uses whatever SGP4 branch its own elements select.
 ///
 /// # Arguments
 /// * `r` - The target position \[km\]
@@ -2606,7 +2536,7 @@ pub(crate) fn element_set(
 /// # References
 /// - C. G. Broyden, "A Class of Methods for Solving Nonlinear Simultaneous
 ///   Equations," *Mathematics of Computation* 19, 1965
-pub(crate) fn fixed_point(
+fn fixed_point(
     r: &[f64; 3],
     v: &[f64; 3],
     epoch: &DateTime,
@@ -2829,7 +2759,7 @@ fn wrap_pi(angle: f64) -> f64 {
 /// * `Some(result)` - The fixed-point result at the fit epoch
 /// * `None` - If either loop fails or SGP4 can't propagate to the epoch
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn guess_at_epoch(
+fn guess_at_epoch(
     r: &[f64; 3],
     v: &[f64; 3],
     source: &DateTime,
@@ -2871,7 +2801,7 @@ pub(crate) fn guess_at_epoch(
 ///
 /// # Returns
 /// * `candidates` - Up to [`MAX_CANDIDATES`] candidates, possibly none
-pub(crate) fn data_candidates(
+fn data_candidates(
     observations: &[CheckedObservation],
     epoch: &DateTime,
     epoch_jd: (f64, f64),
@@ -3042,7 +2972,7 @@ fn triple_guess(
 ///
 /// # Returns
 /// * `order` - Input indices of the full states, in candidate order
-pub(crate) fn state_order(observations: &[CheckedObservation], epoch_jd: (f64, f64)) -> Vec<usize> {
+fn state_order(observations: &[CheckedObservation], epoch_jd: (f64, f64)) -> Vec<usize> {
     let mut keyed: Vec<(f64, f64, usize)> = observations
         .iter()
         .enumerate()
@@ -3148,7 +3078,7 @@ fn triple_window(observations: &[CheckedObservation], mu: f64) -> f64 {
 ///
 /// # Panics
 /// * If `rank` is outside `by_time`
-pub(crate) fn triple_options(
+fn triple_options(
     observations: &[CheckedObservation],
     by_time: &[usize],
     rank: usize,
@@ -3301,7 +3231,7 @@ fn leg_pairs(left: &[(usize, f64)], right: &[(usize, f64)], balanced: bool) -> V
 /// # Returns
 /// * `Some(v2)` - The velocity at r2 \[km/s\]
 /// * `None` - If a check fails or the velocity isn't finite
-pub(crate) fn triple_velocity(
+fn triple_velocity(
     r1: &[f64; 3],
     r2: &[f64; 3],
     r3: &[f64; 3],
@@ -3530,10 +3460,7 @@ fn herrick_gibbs(
 /// # Returns
 /// * `states` - The state at each observation time, in input order, or
 ///   `None` where SGP4 fails
-pub(crate) fn propagated_states(
-    sgp4: &Sgp4,
-    observations: &[CheckedObservation],
-) -> Vec<Option<StateVector>> {
+fn propagated_states(sgp4: &Sgp4, observations: &[CheckedObservation]) -> Vec<Option<StateVector>> {
     observations
         .iter()
         .map(|obs| {
@@ -3610,26 +3537,10 @@ fn observation_score(
     l: &NoiseFactor,
     state: &StateVector,
 ) -> f64 {
-    let rho = match (measurement, l) {
-        (
-            CheckedMeasurement::State {
-                position, velocity, ..
-            },
-            NoiseFactor::State(l),
-        ) => {
-            let y: [f64; 6] = core::array::from_fn(|k| {
-                if k < 3 {
-                    position[k] - state.position[k]
-                } else {
-                    velocity[k - 3] - state.velocity[k - 3]
-                }
-            });
-            normalized_residual(l, &y)
-        }
-        (CheckedMeasurement::Position { position, .. }, NoiseFactor::Position(l)) => {
-            let y: [f64; 3] = core::array::from_fn(|k| position[k] - state.position[k]);
-            normalized_residual(l, &y)
-        }
+    let (y, rows) = observed_minus_computed(measurement, state);
+    let rho = match (l, rows) {
+        (NoiseFactor::State(l), 6) => normalized_residual(l, &y),
+        (NoiseFactor::Position(l), 3) => normalized_residual(l, &[y[0], y[1], y[2]]),
         _ => panic!("a noise factor matches its measurement"),
     };
     if rho.is_finite() { rho } else { f64::INFINITY }
@@ -3656,28 +3567,50 @@ fn whitened_residual(
     l: &NoiseFactor,
     state: &StateVector,
 ) -> ([f64; 6], usize) {
-    match (measurement, l) {
-        (
-            CheckedMeasurement::State {
-                position, velocity, ..
-            },
-            NoiseFactor::State(l),
-        ) => {
-            let y: [f64; 6] = core::array::from_fn(|k| {
+    let (y, rows) = observed_minus_computed(measurement, state);
+    match (l, rows) {
+        (NoiseFactor::State(l), 6) => (solve_lower(l, &y), 6),
+        (NoiseFactor::Position(l), 3) => {
+            let w = solve_lower(l, &[y[0], y[1], y[2]]);
+            ([w[0], w[1], w[2], 0.0, 0.0, 0.0], 3)
+        }
+        _ => panic!("a noise factor matches its measurement"),
+    }
+}
+
+/// Observed minus computed for one observation
+///
+/// # Arguments
+/// * `measurement` - The checked measurement
+/// * `state` - The propagated state at the observation time
+///
+/// # Returns
+/// * `(y, rows)` - The residual in the first `rows` entries of `y`: 6 for a
+///   full state (position then velocity), 3 for a position
+fn observed_minus_computed(
+    measurement: &CheckedMeasurement,
+    state: &StateVector,
+) -> ([f64; 6], usize) {
+    match measurement {
+        CheckedMeasurement::State {
+            position, velocity, ..
+        } => {
+            let y = core::array::from_fn(|k| {
                 if k < 3 {
                     position[k] - state.position[k]
                 } else {
                     velocity[k - 3] - state.velocity[k - 3]
                 }
             });
-            (solve_lower(l, &y), 6)
+            (y, 6)
         }
-        (CheckedMeasurement::Position { position, .. }, NoiseFactor::Position(l)) => {
-            let y: [f64; 3] = core::array::from_fn(|k| position[k] - state.position[k]);
-            let w = solve_lower(l, &y);
-            ([w[0], w[1], w[2], 0.0, 0.0, 0.0], 3)
+        CheckedMeasurement::Position { position, .. } => {
+            let mut y = [0.0; 6];
+            for k in 0..3 {
+                y[k] = position[k] - state.position[k];
+            }
+            (y, 3)
         }
-        _ => panic!("a noise factor matches its measurement"),
     }
 }
 
@@ -3691,7 +3624,7 @@ fn whitened_residual(
 ///
 /// # Returns
 /// * `median` - The median, or infinity for an empty list
-pub(crate) fn median(values: &[f64]) -> f64 {
+fn median(values: &[f64]) -> f64 {
     if values.is_empty() {
         return f64::INFINITY;
     }
@@ -3716,7 +3649,7 @@ pub(crate) fn median(values: &[f64]) -> f64 {
 /// # Returns
 /// * `Some(index)` - The winning candidate
 /// * `None` - If no candidate has a finite median
-pub(crate) fn best_candidate(ranking: &[(f64, f64)]) -> Option<usize> {
+fn best_candidate(ranking: &[(f64, f64)]) -> Option<usize> {
     ranking
         .iter()
         .enumerate()
@@ -3737,7 +3670,7 @@ pub(crate) fn best_candidate(ranking: &[(f64, f64)]) -> Option<usize> {
 ///
 /// # Returns
 /// * `problem` - The fixed data of the fit
-pub(crate) fn lm_problem<'a>(
+fn lm_problem<'a>(
     observations: &'a [CheckedObservation],
     guess: &'a StartingGuess,
     opts: &FitOptions,
@@ -3767,7 +3700,7 @@ pub(crate) fn lm_problem<'a>(
 ///
 /// # Returns
 /// * `x` - (n, a_f, a_g, chi, psi, lambda, B*)
-pub(crate) fn unknowns(elements: &EquinoctialElements, bstar: f64) -> [f64; UNKNOWNS] {
+fn unknowns(elements: &EquinoctialElements, bstar: f64) -> [f64; UNKNOWNS] {
     let e = element_vector(elements);
     [e[0], e[1], e[2], e[3], e[4], e[5], bstar]
 }
@@ -3808,7 +3741,7 @@ fn point_element_set(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<GenPert
 /// # Returns
 /// * `Some(sgp4)` - SGP4 initialized from `x` at the fit epoch
 /// * `None` - If an unknown isn't finite or SGP4 rejects the elements
-pub(crate) fn held_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
+fn held_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
     let gp = point_element_set(problem, x)?;
     init_sgp4_with_branches(&gp, Some(&problem.wgs), &problem.branches).ok()
 }
@@ -3823,7 +3756,7 @@ pub(crate) fn held_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Optio
 /// * `Some(sgp4)` - SGP4 initialized from `x` at the fit epoch, as
 ///   [`init_sgp4`] does
 /// * `None` - If an unknown isn't finite or SGP4 rejects the elements
-pub(crate) fn natural_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
+fn natural_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Option<Sgp4> {
     let gp = point_element_set(problem, x)?;
     init_sgp4(&gp, Some(&problem.wgs)).ok()
 }
@@ -3839,7 +3772,7 @@ pub(crate) fn natural_propagator(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> Op
 ///
 /// # Returns
 /// * `on_side` - True if SGP4 initializes at `x` with the held live branches
-pub(crate) fn on_held_side(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> bool {
+fn on_held_side(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> bool {
     natural_propagator(problem, x)
         .is_some_and(|s| live_branches(&s.branches) == live_branches(&problem.branches))
 }
@@ -3857,7 +3790,7 @@ pub(crate) fn on_held_side(problem: &LmProblem, x: &[f64; UNKNOWNS]) -> bool {
 ///
 /// # Returns
 /// * `live` - The choices, with those that don't change the model cleared
-pub(crate) fn live_branches(branches: &Branches) -> Branches {
+fn live_branches(branches: &Branches) -> Branches {
     let near = !branches.deep_space;
     let simplified = near && branches.simplified_drag;
     Branches {
@@ -3892,7 +3825,7 @@ pub(crate) fn live_branches(branches: &Branches) -> Branches {
 /// * `None` - If [`held_propagator`] fails, SGP4 fails at a kept observation
 ///   time, or a residual isn't finite. The point needn't be on the held side;
 ///   the held branches are forced
-pub(crate) fn whitened_residuals(
+fn whitened_residuals(
     problem: &LmProblem,
     kept: &[usize],
     x: &[f64; UNKNOWNS],
@@ -3926,7 +3859,7 @@ pub(crate) fn whitened_residuals(
 ///
 /// # Returns
 /// * `h` - The step of each unknown, in its own units
-pub(crate) fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNOWNS] {
+fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNOWNS] {
     let n_scale = if tau_max > 0.0 {
         abs(x[0]).min(1.0 / tau_max)
     } else {
@@ -3948,8 +3881,8 @@ pub(crate) fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNO
 /// unknown. Each column is a central difference with the held branches
 /// forced, so a difference across an edge sees no jump; where SGP4 fails at
 /// the point at -h or +h, the 3-point one-sided difference on the other side
-/// is used instead, which keeps O(h^2) accuracy. The prior row is set exactly: 1/sigma_B in the B*
-/// column and 0 elsewhere.
+/// is used instead, which keeps O(h^2) accuracy. The prior row is set
+/// exactly: 1/sigma_B in the B* column and 0 elsewhere.
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -3961,7 +3894,7 @@ pub(crate) fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNO
 /// # Returns
 /// * `Some(a)` - The Jacobian, one row per entry of `base`
 /// * `None` - If a column can't be evaluated on either side, or isn't finite
-pub(crate) fn jacobian(
+fn jacobian(
     problem: &LmProblem,
     kept: &[usize],
     x: &[f64; UNKNOWNS],
@@ -4072,7 +4005,7 @@ fn difference_column(
 /// # Returns
 /// * `lin` - The factors, the projected right-hand side, the scaled gradient
 ///   and the column scales
-pub(crate) fn linearize(a: &mut [[f64; UNKNOWNS]], b: &[f64]) -> Linearization {
+fn linearize(a: &mut [[f64; UNKNOWNS]], b: &[f64]) -> Linearization {
     let mut scale = [0.0; UNKNOWNS];
     for (k, d) in scale.iter_mut().enumerate() {
         let norm = sqrt(a.iter().map(|row| row[k] * row[k]).sum());
@@ -4109,7 +4042,7 @@ pub(crate) fn linearize(a: &mut [[f64; UNKNOWNS]], b: &[f64]) -> Linearization {
 ///
 /// # Returns
 /// * `full_rank` - True if sigma_min/sigma_max is at least [`RANK_TOLERANCE`]
-pub(crate) fn full_rank(lin: &Linearization) -> bool {
+fn full_rank(lin: &Linearization) -> bool {
     // Written as a positive test so a NaN singular value counts as deficient
     lin.svd.sigma[UNKNOWNS - 1] >= RANK_TOLERANCE * lin.svd.sigma[0]
 }
@@ -4117,8 +4050,8 @@ pub(crate) fn full_rank(lin: &Linearization) -> bool {
 /// Step test of equation 7 of the fit plan
 ///
 /// The Gauss-Newton step's squared Mahalanobis length, sum of c_i^2, must be
-/// at most [`step_threshold`]. It is skipped (fails) when the Jacobian is rank deficient or
-/// the cost isn't finite, since inf <= inf would pass.
+/// at most [`step_threshold`]. It fails when the Jacobian is rank deficient,
+/// and when the cost isn't finite, since inf <= inf would pass.
 ///
 /// # Arguments
 /// * `lin` - The linearization at the iterate
@@ -4128,7 +4061,7 @@ pub(crate) fn full_rank(lin: &Linearization) -> bool {
 ///
 /// # Returns
 /// * `converged` - True if the iterate passes the test
-pub(crate) fn step_converged(lin: &Linearization, cost: f64, rows: usize, tolerance: f64) -> bool {
+fn step_converged(lin: &Linearization, cost: f64, rows: usize, tolerance: f64) -> bool {
     if !full_rank(lin) || !cost.is_finite() {
         return false;
     }
@@ -4173,7 +4106,7 @@ fn step_threshold(cost: f64, rows: usize, tolerance: f64) -> f64 {
 /// # References
 /// - H. B. Nielsen, "Damping Parameter in Marquardt's Method," IMM-REP-1999-05,
 ///   Technical University of Denmark, 1999
-pub(crate) fn damping_after_accept(mu: f64, gain: f64) -> f64 {
+fn damping_after_accept(mu: f64, gain: f64) -> f64 {
     let t = 2.0 * gain - 1.0;
     (mu * (1.0 - t * t * t).max(1.0 / 3.0)).max(f64::MIN_POSITIVE)
 }
@@ -4220,7 +4153,7 @@ pub(crate) fn damping_after_accept(mu: f64, gain: f64) -> f64 {
 ///   edges it is held against and the reason the run stopped. `StartFailed`
 ///   if the starting point doesn't choose the held branches, SGP4 can't
 ///   evaluate it, or its cost isn't finite
-pub(crate) fn levenberg_marquardt(
+fn levenberg_marquardt(
     problem: &LmProblem,
     kept: &[usize],
     x0: &[f64; UNKNOWNS],
@@ -4258,26 +4191,10 @@ fn lm_loop(
     opts: &FitOptions,
     stop_across: bool,
 ) -> LmRun {
-    let mut run = LmRun {
-        x: *x0,
-        cost: f64::INFINITY,
-        iterations: 0,
-        status: LmStatus::StartFailed,
-        active: Vec::new(),
-        linearization: None,
-        slide_floor: None,
-    };
-    if !on_held_side(problem, x0) {
-        return run;
-    }
-    let Some(mut b) = whitened_residuals(problem, kept, x0) else {
+    let (mut run, start) = start_run(problem, kept, x0);
+    let Some(mut b) = start else {
         return run;
     };
-    let start_cost = sum_of_squares(&b);
-    if !start_cost.is_finite() {
-        return run;
-    }
-    run.cost = start_cost;
     let tau_max = kept_tau_max(problem, kept);
 
     let mut mu = opts.initial_damping;
@@ -4473,6 +4390,46 @@ fn lm_loop(
     }
 }
 
+/// The starting point of a Levenberg-Marquardt run
+///
+/// # Arguments
+/// * `problem` - The fixed data of the fit
+/// * `kept` - Input indices of the observations in the fit
+/// * `x0` - The starting point
+///
+/// # Returns
+/// * `(run, b)` - The run at `x0` with no builds and status `StartFailed`,
+///   and the whitened residuals there. `b` is `None`, and the cost infinite,
+///   if `x0` doesn't choose the held branches, SGP4 can't evaluate it, or its
+///   cost isn't finite
+fn start_run(
+    problem: &LmProblem,
+    kept: &[usize],
+    x0: &[f64; UNKNOWNS],
+) -> (LmRun, Option<Vec<f64>>) {
+    let mut run = LmRun {
+        x: *x0,
+        cost: f64::INFINITY,
+        iterations: 0,
+        status: LmStatus::StartFailed,
+        active: Vec::new(),
+        linearization: None,
+        slide_floor: None,
+    };
+    if !on_held_side(problem, x0) {
+        return (run, None);
+    }
+    let Some(b) = whitened_residuals(problem, kept, x0) else {
+        return (run, None);
+    };
+    let cost = sum_of_squares(&b);
+    if !cost.is_finite() {
+        return (run, None);
+    }
+    run.cost = cost;
+    (run, Some(b))
+}
+
 /// Evaluate a trial point of a Levenberg-Marquardt run
 ///
 /// The point is first moved back onto the targets of the active edges, then
@@ -4594,7 +4551,7 @@ fn blocked_step(
 /// # Returns
 /// * `g` - The edge function value: period \[min\], Brouwer n \[rad/min\],
 ///   perigee height \[km\], e, or inclination \[rad\], relative to the edge
-pub(crate) fn edge_value(sgp4: &Sgp4, edge: Edge) -> f64 {
+fn edge_value(sgp4: &Sgp4, edge: Edge) -> f64 {
     let b = &sgp4.brouwer0;
     match edge {
         Edge::DeepSpace => b.period - DEEP_SPACE_PERIOD,
@@ -4624,7 +4581,7 @@ pub(crate) fn edge_value(sgp4: &Sgp4, edge: Edge) -> f64 {
 ///
 /// # Returns
 /// * `side` - +1.0 or -1.0
-pub(crate) fn edge_side(sgp4: &Sgp4, edge: Edge) -> f64 {
+fn edge_side(sgp4: &Sgp4, edge: Edge) -> f64 {
     let g = edge_value(sgp4, edge);
     if g > 0.0 {
         1.0
@@ -4669,7 +4626,7 @@ fn edge_scale(edge: Edge) -> f64 {
 ///
 /// # Returns
 /// * `live` - True if the branch on the other side uses other formulas
-pub(crate) fn edge_live(sgp4: &Sgp4, edge: Edge) -> bool {
+fn edge_live(sgp4: &Sgp4, edge: Edge) -> bool {
     let branches = &sgp4.branches;
     let near = !branches.deep_space;
     match edge {
@@ -5456,7 +5413,7 @@ fn across_edge(
 ///
 /// # Returns
 /// * `replaces` - True if `other` is the better result
-pub(crate) fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool {
+fn replaces_best(best: &LmRun, other: &LmRun, rows_b: usize) -> bool {
     if other.status == LmStatus::StartFailed || !other.cost.is_finite() {
         return false;
     }
@@ -5519,7 +5476,7 @@ fn tie_margin(cost: f64, rows_b: usize) -> f64 {
 /// # Returns
 /// * `fit` - The chosen run, the branches it held and the builds of every
 ///   run, the certificate's included
-pub(crate) fn fit_sides(
+fn fit_sides(
     problem: &LmProblem,
     kept: &[usize],
     x0: &[f64; UNKNOWNS],
@@ -5854,26 +5811,10 @@ fn held_eccentricity_run(
     x0: &[f64; UNKNOWNS],
     opts: &FitOptions,
 ) -> LmRun {
-    let mut run = LmRun {
-        x: *x0,
-        cost: f64::INFINITY,
-        iterations: 0,
-        status: LmStatus::StartFailed,
-        active: Vec::new(),
-        linearization: None,
-        slide_floor: None,
-    };
-    if !on_held_side(problem, x0) {
-        return run;
-    }
-    let Some(mut b) = whitened_residuals(problem, kept, x0) else {
+    let (mut run, start) = start_run(problem, kept, x0);
+    let Some(mut b) = start else {
         return run;
     };
-    run.cost = sum_of_squares(&b);
-    if !run.cost.is_finite() {
-        run.cost = f64::INFINITY;
-        return run;
-    }
     let tau_max = kept_tau_max(problem, kept);
     let mut mu = opts.initial_damping;
     let mut nu = 2.0;
@@ -5964,9 +5905,8 @@ fn eccentricity(x: &[f64; UNKNOWNS]) -> f64 {
 /// whose normalized residual against the starting candidate is above
 /// [`GROSS_OUTLIER_FACTOR`] times max(median, 1) is set aside, or above the
 /// cutoff if that is larger, so the pre-screen is never stricter than the
-/// passes that recheck it, unless that
-/// would break the rejection limits ([`rejection_allowed`]), in which case
-/// none is. The residuals are the candidate's scores, or one propagation of
+/// passes that recheck it. If that would break the rejection limits
+/// ([`rejection_allowed`]), none is set aside. The residuals are the candidate's scores, or one propagation of
 /// an initial GP set, which isn't scored.
 ///
 /// # Arguments
@@ -5976,7 +5916,7 @@ fn eccentricity(x: &[f64; UNKNOWNS]) -> f64 {
 ///
 /// # Returns
 /// * `set_aside` - Input indices of the observations set aside, ascending
-pub(crate) fn pre_screen(
+fn pre_screen(
     observations: &[CheckedObservation],
     guess: &StartingGuess,
     opts: &FitOptions,
@@ -6031,7 +5971,7 @@ pub(crate) fn pre_screen(
 ///
 /// # Returns
 /// * `outcome` - The chosen fit, its rejected set and the builds of every fit
-pub(crate) fn reject_outliers(
+fn reject_outliers(
     problem: &LmProblem,
     first: SideFit,
     rejected: Vec<usize>,
@@ -6194,7 +6134,7 @@ fn rejection_allowed(
 ///
 /// # Returns
 /// * `kept` - The other indices, ascending
-pub(crate) fn kept_indices(count: usize, rejected: &[usize]) -> Vec<usize> {
+fn kept_indices(count: usize, rejected: &[usize]) -> Vec<usize> {
     (0..count)
         .filter(|j| rejected.binary_search(j).is_err())
         .collect()
@@ -6283,7 +6223,7 @@ fn finish(
 /// # Errors
 /// * [`FitError::Underdetermined`] - If the Jacobian can't be built or either
 ///   factorization fails the rank test
-pub(crate) fn fit_covariance(
+fn fit_covariance(
     problem: &LmProblem,
     kept: &[usize],
     x: &[f64; UNKNOWNS],
@@ -6361,7 +6301,7 @@ fn inverse_information(lin: &Linearization) -> [[f64; UNKNOWNS]; UNKNOWNS] {
 ///
 /// # Returns
 /// * `gp` - The element set
-pub(crate) fn output_element_set(
+fn output_element_set(
     problem: &LmProblem,
     x: &[f64; UNKNOWNS],
     opts: &FitOptions,
@@ -6425,7 +6365,7 @@ pub(crate) fn output_element_set(
 /// # Returns
 /// * `rev` - The rev number at `to`'s epoch; `from`'s if either epoch can't
 ///   be converted to a Julian date
-pub(crate) fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -> i64 {
+fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -> i64 {
     let (Ok(jd0), Ok(jd1)) = (utc2jday(&from.epoch_datetime), utc2jday(&to.epoch_datetime)) else {
         return from.revolution_number_at_epoch;
     };
@@ -6624,6 +6564,61 @@ mod tests {
     use super::*;
     use crate::common::WGS72;
     use crate::math::{abs, powf};
+
+    /// Retrograde factor for an inclination
+    ///
+    /// The equinoctial node vector is singular at one inclination: i = 180 degrees
+    /// for f_r = +1 and i = 0 for f_r = -1. Choosing f_r = +1 up to 90 degrees and
+    /// -1 above keeps every orbit at least 90 degrees from its singularity.
+    ///
+    /// # Arguments
+    /// * `inclination` - The inclination \[rad\]
+    ///
+    /// # Returns
+    /// * `f_r` - +1.0 for an inclination up to 90 degrees, -1.0 above
+    fn retrograde_factor(inclination: f64) -> f64 {
+        if inclination <= PI / 2.0 { 1.0 } else { -1.0 }
+    }
+
+    /// Convert classical elements to equinoctial elements
+    ///
+    /// Chooses the retrograde factor from the inclination with
+    /// [`retrograde_factor`].
+    ///
+    /// # Arguments
+    /// * `classical` - The classical elements, in GP units
+    ///
+    /// # Returns
+    /// * `(elements, f_r)` - The equinoctial elements and the retrograde factor
+    ///   they use
+    fn classical_to_equinoctial(classical: &ClassicalElements) -> (EquinoctialElements, f64) {
+        let deg = PI / 180.0;
+        let i = classical.inclination * deg;
+        let raan = classical.right_ascension_of_ascending_node * deg;
+        let argp = classical.argument_of_perigee * deg;
+        let ma = classical.mean_anomaly * deg;
+        let f_r = retrograde_factor(i);
+
+        // tan(i/2) = sin(i)/(1 + cos(i)), and its reciprocal sin(i)/(1 - cos(i)),
+        // stay finite at both ends of the range
+        let tan_half = if f_r > 0.0 {
+            sin(i) / (1.0 + cos(i))
+        } else {
+            sin(i) / (1.0 - cos(i))
+        };
+        let lon_peri = argp + f_r * raan;
+        let e = classical.eccentricity;
+
+        let elements = EquinoctialElements {
+            n: classical.mean_motion * 2.0 * PI / MINUTES_PER_DAY,
+            a_f: e * cos(lon_peri),
+            a_g: e * sin(lon_peri),
+            chi: tan_half * sin(raan),
+            psi: tan_half * cos(raan),
+            lambda: rem_euclid(ma + lon_peri, 2.0 * PI),
+        };
+        (elements, f_r)
+    }
 
     /// Classical elements in GP units
     ///
@@ -8190,7 +8185,7 @@ mod tests {
     ///
     /// The guess matches SGP4's source state propagated to the epoch for a
     /// 0.43 ms offset, several hours, an epoch outside the observation span,
-    /// and deep-space orbits, and the mode flags are recorded at the epoch.
+    /// and deep-space orbits, and the branch choices are recorded at the epoch.
     ///
     /// # Panics
     /// * If a guess misses its target or records the wrong flags
@@ -9129,7 +9124,7 @@ mod tests {
         assert_eq!(g.sgp4.wgs.mu, WGS84.mu);
     }
 
-    /// The mode flags are recorded at the fit epoch
+    /// The branch choices are recorded at the fit epoch
     ///
     /// They come from the start at the fit epoch, not from the initial GP set
     /// at its own epoch: drag carries a 225.1-minute orbit below the
@@ -9244,6 +9239,9 @@ mod tests {
     }
 
     /// 12-hour truth at [`TRUTH_DAY`]: GPS-like, e = 0.01, not resonant
+    ///
+    /// # Returns
+    /// * `truth` - The propagator
     fn twelve_hour() -> Sgp4 {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
@@ -9260,7 +9258,7 @@ mod tests {
         init_sgp4(&gp, None).expect("valid elements")
     }
 
-    /// Value of one element where a mode flag switches, by bisection
+    /// Value of one element where a branch choice switches, by bisection
     ///
     /// # Arguments
     /// * `base` - The element set; every other element stays as given
@@ -9354,6 +9352,19 @@ mod tests {
     /// * `kept` - 0 to N - 1
     fn all_kept(setup: &LmSetup) -> Vec<usize> {
         (0..setup.checked.len()).collect()
+    }
+
+    /// The problem, kept observations and starting point of a setup
+    ///
+    /// # Arguments
+    /// * `setup` - The setup
+    ///
+    /// # Returns
+    /// * `(problem, kept, x0)` - The problem, every observation kept, and the
+    ///   starting guess's unknowns
+    fn setup_start(setup: &LmSetup) -> (LmProblem<'_>, Vec<usize>, [f64; UNKNOWNS]) {
+        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        (setup_problem(setup), all_kept(setup), x0)
     }
 
     /// Largest |tau_j| of a problem
@@ -9603,6 +9614,28 @@ mod tests {
         }
     }
 
+    /// Elements near the 225-minute deep-space gate at [`TRUTH_DAY`]
+    ///
+    /// 6.4 revs/day, about 225 minutes, e = 0.1 and i = 30 degrees, for the
+    /// tests that move one element across a gate.
+    ///
+    /// # Returns
+    /// * `gp` - The element set
+    fn gate_base() -> GenPerturbElementSet {
+        GenPerturbElementSet {
+            epoch_datetime: day(TRUTH_DAY),
+            mean_motion: 6.4,
+            eccentricity: 0.1,
+            inclination: 30.0,
+            right_ascension_of_ascending_node: 10.0,
+            argument_of_perigee: 90.0,
+            mean_anomaly: 0.0,
+            bstar: 1e-4,
+            classification: 'U',
+            ..Default::default()
+        }
+    }
+
     /// Finite differences beside an edge cross it with the held branches forced
     ///
     /// With the truth just inside the 225-minute gate (in n) and the e = 0.5
@@ -9615,18 +9648,7 @@ mod tests {
     /// * If a column isn't central or disagrees, or the held side is wrong
     #[test]
     fn test_forced_differences_beside_gate() {
-        let base = GenPerturbElementSet {
-            epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 6.4,
-            eccentricity: 0.1,
-            inclination: 30.0,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 90.0,
-            mean_anomaly: 0.0,
-            bstar: 1e-4,
-            classification: 'U',
-            ..Default::default()
-        };
+        let base = gate_base();
         let (deep, _) = gate(
             &base,
             |gp, v| gp.mean_motion = v,
@@ -9834,7 +9856,7 @@ mod tests {
     ///
     /// For LEO, near-equatorial LEO and GEO, the 24-hour resonance, the hard
     /// case O5 and HEO, states and positions alone, LM started from the data
-    /// stops by the step test with the truth's mode flags, its unknowns at
+    /// stops by the step test with the truth's branch choices, its unknowns at
     /// roundoff from the truth and its RMS far below 1 mm.
     ///
     /// # Panics
@@ -9991,18 +10013,7 @@ mod tests {
     /// * If a run crosses a gate, or a fit ends away from the truth
     #[test]
     fn test_held_flags() {
-        let base = GenPerturbElementSet {
-            epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 6.4,
-            eccentricity: 0.1,
-            inclination: 30.0,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 90.0,
-            mean_anomaly: 0.0,
-            bstar: 1e-4,
-            classification: 'U',
-            ..Default::default()
-        };
+        let base = gate_base();
         let whole = GenPerturbElementSet {
             eccentricity: 0.01,
             ..base.clone()
@@ -10061,9 +10072,7 @@ mod tests {
                 live_branches(&t.branches),
                 "{name}: start across the gate"
             );
-            let problem = setup_problem(&setup);
-            let kept = all_kept(&setup);
-            let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+            let (problem, kept, x0) = setup_start(&setup);
 
             // One run holds its side and ends against the gate
             let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
@@ -10245,9 +10254,7 @@ mod tests {
                 opts.initial_guess = Some(with_value(base, *set, start_v));
                 opts.bstar_prior_center = Some(base.bstar);
                 let setup = lm_setup(&obs, &opts);
-                let problem = setup_problem(&setup);
-                let kept = all_kept(&setup);
-                let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+                let (problem, kept, x0) = setup_start(&setup);
                 let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
                 assert_eq!(run.status, LmStatus::Converged, "{name}: held side");
                 assert!(on_held_side(&problem, &run.x), "{name}");
@@ -10884,9 +10891,7 @@ mod tests {
             ..heo
         });
         let setup = lm_setup(&obs, &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
         assert_eq!(run.status, LmStatus::Converged, "{run:?}");
         assert!(on_held_side(&problem, &run.x));
@@ -10973,9 +10978,7 @@ mod tests {
             ..epoch_opts(TRUTH_DAY)
         };
         let setup = lm_setup(&noisy_states(&t, 24), &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         assert!(!setup.guess.branches.c3_terms, "start inside e = 1e-4");
 
         let first = lm_loop(&problem, &kept, &x0, &opts, true);
@@ -11099,9 +11102,7 @@ mod tests {
                 let mut opts = epoch_opts(TRUTH_DAY);
                 opts.bstar_prior_center = Some(leo.bstar);
                 let setup = lm_setup(&obs, &opts);
-                let problem = setup_problem(&setup);
-                let kept = all_kept(&setup);
-                let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+                let (problem, kept, x0) = setup_start(&setup);
                 let first = levenberg_marquardt(&problem, &kept, &x0, &opts);
                 let fit = fit_sides(&problem, &kept, &x0, &opts);
                 assert_eq!(fit.run.status, LmStatus::Converged, "seed {seed}");
@@ -11132,9 +11133,7 @@ mod tests {
         opts.wgs = Some(WGS84);
         opts.bstar_prior_center = Some(gp.bstar);
         let setup = lm_setup(&obs, &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
         assert_eq!(run.status, LmStatus::Converged);
         let fitted = held_propagator(&problem, &run.x).expect("initializes");
@@ -11330,9 +11329,7 @@ mod tests {
         opts.initial_guess = Some(t.gp.clone());
         opts.max_damping = 1.5 * opts.initial_damping;
         let setup = lm_setup(&obs, &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         let start_cost = sum_of_squares(&whitened_residuals(&problem, &kept, &x0).unwrap());
         let run = levenberg_marquardt(&problem, &kept, &x0, &opts);
         assert_eq!(run.status, LmStatus::DampingLimit);
@@ -11363,18 +11360,7 @@ mod tests {
     /// * If the fit stays on the starting side or misses the state
     #[test]
     fn test_single_state_across_edge() {
-        let base = GenPerturbElementSet {
-            epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 6.4,
-            eccentricity: 0.1,
-            inclination: 30.0,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 90.0,
-            mean_anomaly: 0.0,
-            bstar: 1e-4,
-            classification: 'U',
-            ..Default::default()
-        };
+        let base = gate_base();
         let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
         let (deep, near) = gate(&base, n_set, |s| s.deep_space, 6.3, 6.5);
         let truth_gp = with_value(&base, n_set, deep * (1.0 - 1e-6));
@@ -13575,9 +13561,7 @@ mod tests {
             ..epoch_opts(TRUTH_DAY)
         };
         let setup = lm_setup(&obs, &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         let stalled = edge_sides(&problem, &kept, &x0, &opts);
         assert_ne!(stalled.run.status, LmStatus::Converged);
         assert!(eccentricity(&stalled.run.x) <= FLOOR_DISK);
@@ -13634,9 +13618,7 @@ mod tests {
                     assert!(fit_gp(&obs, &opts).is_ok(), "{label}");
 
                     let setup = lm_setup(&obs, &opts);
-                    let problem = setup_problem(&setup);
-                    let kept = all_kept(&setup);
-                    let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+                    let (problem, kept, x0) = setup_start(&setup);
                     let fit = edge_sides(&problem, &kept, &x0, &opts);
                     if fit.run.status == LmStatus::Converged || e == 0.0 {
                         // At e = 0 the truth's unknowns lose its argument of
@@ -13707,9 +13689,7 @@ mod tests {
         let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
         let opts = epoch_opts(TRUTH_DAY);
         let setup = lm_setup(&obs, &opts);
-        let problem = setup_problem(&setup);
-        let kept = all_kept(&setup);
-        let x0 = unknowns(&setup.guess.elements, setup.guess.bstar);
+        let (problem, kept, x0) = setup_start(&setup);
         let converged = edge_sides(&problem, &kept, &x0, &opts);
         assert_eq!(converged.run.status, LmStatus::Converged);
         assert_eq!(
