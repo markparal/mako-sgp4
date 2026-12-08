@@ -1135,7 +1135,7 @@ $$
 t = 1440 \left[ \left(JD - JD_0\right) + \left(JD_{frac} - JD_{frac,0}\right) \right] \qquad (7.1.5)
 $$
 
-The conversion is only valid for dates on or after October 10th, 1582, and it treats UTC as a uniform time scale. Leap seconds are not accounted for in the conversion, so intervals that span a leap second are off by one second. This is almost never of practical concern.
+The conversion is only valid for dates on or after October 15th, 1582, and it treats UTC as a uniform time scale. Leap seconds are not accounted for in the conversion, so intervals that span a leap second are off by one second. This is almost never of practical concern.
 
 ### 7.2 Account for Earth Zonal Gravity and Partial Atmospheric Drag Effects
 Implemented in `sgp4_prop_delta` (`src/sgp4.rs`).

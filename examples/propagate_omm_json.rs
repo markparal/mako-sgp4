@@ -3,7 +3,7 @@
 // ------------------
 // External Libraries
 // ------------------
-use std::env;
+use std::{env, fs};
 
 // ------------------
 // Internal Libraries
@@ -47,6 +47,9 @@ fn main() {
 
     // Import the OMM-JSON file into an SGP4 propagator. Returns a vector of SGP4 propagators
     let omm_sgp4s = from_omm_json_file(path_str).unwrap();
+
+    // Remove the temporary file
+    fs::remove_file(&path).unwrap();
 
     // Propagate the OMM-JSON propagator to the epoch time. Returns a StateVector struct
     let state = sgp4_prop_delta(&omm_sgp4s[0], 0.0).unwrap();

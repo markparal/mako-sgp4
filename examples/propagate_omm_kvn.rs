@@ -74,7 +74,7 @@ fn main() {
         timezone: Timezone::UTC,
     };
 
-    // Propagate the OMM-KVN propagator to the epoch time. Returns a StateVector struct
+    // Propagate the OMM-KVN propagator to the desired datetime. Returns a StateVector struct
     let state = sgp4_prop_datetime(&omm_kvn_sgp4s[0], &desired_datetime).unwrap();
 
     // Print the result in TEME coordinates

@@ -32,7 +32,7 @@ use crate::math::{powi, sqrt};
 ///
 /// # References
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Wgs {
     /// Earth's standard gravitational parameter \[km^3/s^2\]
     pub mu: f64,
@@ -81,9 +81,7 @@ pub struct Wgs {
 /// // Assert the frame used by SGP4
 /// assert_eq!(state.coordinate_frame, CoordinateFrame::TEME);
 /// ```
-///
-/// # References
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct StateVector {
     /// Position \[x, y, z\] \[km\]
     pub position: [f64; 3],
@@ -112,8 +110,6 @@ pub struct StateVector {
 ///
 /// assert_eq!(frame, CoordinateFrame::default());
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CoordinateFrame {
@@ -219,7 +215,7 @@ pub const WGS84: Wgs = Wgs {
 ///
 /// # Examples
 /// ```rust
-/// use std::f64::consts::PI;
+/// use core::f64::consts::PI;
 /// use mako_sgp4::common::deg2rad;
 ///
 /// // Define a right angle in degrees

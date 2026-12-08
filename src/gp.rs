@@ -32,7 +32,10 @@ use csv::{ReaderBuilder, WriterBuilder};
 // ------------------
 use crate::math::{abs, floor, log10, powi, round};
 use crate::sgp4::{Sgp4, Sgp4Error, init_sgp4};
-use crate::time::{DateTime, Timezone, dayofyr2utc, round_to_microseconds, validate_datetime};
+use crate::time::{
+    DateTime, TLE_TICK_MICROS, Timezone, dayofyr2utc, days_in_month, round_to_microseconds,
+    round_to_tle_epoch, validate_datetime,
+};
 
 // -------
 // Structs
@@ -62,7 +65,7 @@ use crate::time::{DateTime, Timezone, dayofyr2utc, round_to_microseconds, valida
 ///
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct GenPerturbElementSet {
     /// Common name of the satellite (e.g., "ISS (ZARYA)")
     pub common_name: String,
@@ -124,7 +127,7 @@ pub struct GenPerturbElementSet {
 // -----
 
 /// GP errors
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GpError {
     /// TLE line 0 is invalid
@@ -154,7 +157,7 @@ pub enum GpError {
     /// A TLE data line is not 68 characters before the checksum
     InvalidTLELine,
 
-    /// TLE international designator launch number or piece exceeds 3 characters, or the designator is not printable ASCII
+    /// TLE international designator year is not a number, launch number or piece exceeds 3 characters, or the designator is not printable ASCII
     InvalidTLEInternationalDesignator,
 
     /// TLE name contains a character that is not printable ASCII
@@ -239,7 +242,7 @@ impl fmt::Display for GpError {
                 f.write_str("a TLE data line is not 68 characters before the checksum")
             }
             GpError::InvalidTLEInternationalDesignator => f.write_str(
-                "TLE international designator launch number or piece exceeds 3 characters, or the designator is not printable ASCII",
+                "TLE international designator year is not a number, launch number or piece exceeds 3 characters, or the designator is not printable ASCII",
             ),
             GpError::InvalidTLEName => {
                 f.write_str("TLE name contains a character that is not printable ASCII")
@@ -352,10 +355,12 @@ impl FromOmm for f64 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        let normalized = value.replace(['D', 'd'], "E");
+        let normalized = strip_kvn_units(value).replace(['D', 'd'], "E");
         normalized
             .parse::<f64>()
-            .map_err(|_| GpError::InvalidOmmField)
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or(GpError::InvalidOmmField)
     }
 }
 
@@ -365,7 +370,9 @@ impl FromOmm for i32 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        value.parse::<i32>().map_err(|_| GpError::InvalidOmmField)
+        strip_kvn_units(value)
+            .parse::<i32>()
+            .map_err(|_| GpError::InvalidOmmField)
     }
 }
 
@@ -375,7 +382,9 @@ impl FromOmm for i64 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        value.parse::<i64>().map_err(|_| GpError::InvalidOmmField)
+        strip_kvn_units(value)
+            .parse::<i64>()
+            .map_err(|_| GpError::InvalidOmmField)
     }
 }
 
@@ -512,72 +521,35 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     if intl_des.is_empty() {
         // Handle case where international designator is not present
         gp.international_designator = String::new();
-    } else if intl_des.len() < 2 {
-        return Err(GpError::InvalidTleLine1);
     } else {
         // Expand two-digit launch year and insert the COSPAR dash
-        let launch_year = tle_full_year(
-            intl_des[..2]
-                .parse::<i32>()
-                .map_err(|_| GpError::InvalidTleLine1)?,
-        );
-        gp.international_designator = format!("{}-{}", launch_year, &intl_des[2..]);
+        let launch_year = intl_des
+            .get(..2)
+            .and_then(parse_tle_digits)
+            .ok_or(GpError::InvalidTleLine1)?;
+        gp.international_designator = format!("{}-{}", tle_full_year(launch_year), &intl_des[2..]);
     }
 
     // Epoch year (last two numbers)
-    let yr_two_digit: i32 = line1[18..20]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    let yr_two_digit = parse_tle_digits(line1[18..20].trim()).ok_or(GpError::InvalidTleLine1)?;
     let epoch_year = tle_full_year(yr_two_digit);
 
     // Epoch day of year
-    let epoch_day: f64 = line1[20..32]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    let epoch_day = parse_tle_float(&line1[20..32]).ok_or(GpError::InvalidTleLine1)?;
 
     // Epoch UTC datetime
     gp.epoch_datetime = dayofyr2utc(epoch_year, epoch_day).map_err(|_| GpError::InvalidTleEpoch)?;
 
     // 1st derivative of mean motion [revs/day^2]
-    gp.first_derivative_of_mean_motion = line1[33..43]
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| GpError::InvalidTleLine1)?
-        * 2.0;
+    gp.first_derivative_of_mean_motion =
+        parse_tle_float(&line1[33..43]).ok_or(GpError::InvalidTleLine1)? * 2.0;
 
     // 2nd derivative of mean motion [revs/days^3]
-    // Sign is a single column (space, +, or -) and must not be trimmed
-    let nddot_mantissa: f64 = if line1.as_bytes()[44] == b'-' {
-        format!("-0.{}", line1[45..50].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    } else {
-        format!("0.{}", line1[45..50].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    };
-    let nddot_exp: i32 = line1[50..52]
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
-    gp.second_derivative_of_mean_motion = nddot_mantissa * powi(10.0_f64, nddot_exp) * 6.0;
+    gp.second_derivative_of_mean_motion =
+        parse_tle_exp_field(&line1[44..52]).ok_or(GpError::InvalidTleLine1)? * 6.0;
 
     // B* [1/Earth Radii]
-    // Sign is a single column (space, +, or -) and must not be trimmed
-    let bstar_mantissa: f64 = if line1.as_bytes()[53] == b'-' {
-        format!("-0.{}", line1[54..59].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    } else {
-        format!("0.{}", line1[54..59].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    };
-    let bstar_exp: i32 = line1[59..61]
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
-    gp.bstar = bstar_mantissa * powi(10.0_f64, bstar_exp);
+    gp.bstar = parse_tle_exp_field(&line1[53..61]).ok_or(GpError::InvalidTleLine1)?;
 
     // Ephemeris type
     if line1[62..63].trim().is_empty() {
@@ -596,39 +568,23 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
         .map_err(|_| GpError::InvalidTleLine1)?;
 
     // Inclination [degs]
-    gp.inclination = line2[8..16]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.inclination = parse_tle_float(&line2[8..16]).ok_or(GpError::InvalidTleLine2)?;
 
     // Right ascension of ascending node [degs]
-    gp.right_ascension_of_ascending_node = line2[17..25]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.right_ascension_of_ascending_node =
+        parse_tle_float(&line2[17..25]).ok_or(GpError::InvalidTleLine2)?;
 
-    // Eccentricity
-    gp.eccentricity = format!("0.{}", line2[26..33].trim())
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    // Eccentricity, with the decimal point assumed
+    gp.eccentricity = parse_tle_implied_decimal(&line2[26..33]).ok_or(GpError::InvalidTleLine2)?;
 
     // Argument of perigee [degs]
-    gp.argument_of_perigee = line2[34..42]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.argument_of_perigee = parse_tle_float(&line2[34..42]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean anomaly [degs]
-    gp.mean_anomaly = line2[43..51]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.mean_anomaly = parse_tle_float(&line2[43..51]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean motion [revs/day]
-    gp.mean_motion = line2[52..63]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.mean_motion = parse_tle_float(&line2[52..63]).ok_or(GpError::InvalidTleLine2)?;
 
     // Revolution number at epoch
     gp.revolution_number_at_epoch = line2[63..68]
@@ -693,33 +649,19 @@ pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
     let mut i = 0;
 
     while i < lines.len() {
-        // Find TLEs within the string, either 2 or 3 line entries
-        if lines[i].starts_with('1') {
-            // This is likely a 2 line entry, check length
-            if i + 1 >= lines.len() {
-                break;
-            }
-            // Check that next line starts with '2'
-            if lines[i + 1].starts_with('2') {
-                let sgp4 = from_tle_lines(lines[i], lines[i + 1], None)?;
-                sgp4s.push(sgp4);
-                i += 2;
-            } else {
-                i += 1;
-            }
+        // A 2-line entry is a '1' line followed by a '2' line. Testing that pair
+        // first keeps a name such as 1KUNS-PF from being read as line 1
+        if i + 1 < lines.len() && lines[i].starts_with('1') && lines[i + 1].starts_with('2') {
+            sgp4s.push(from_tle_lines(lines[i], lines[i + 1], None)?);
+            i += 2;
+        } else if i + 2 < lines.len()
+            && lines[i + 1].starts_with('1')
+            && lines[i + 2].starts_with('2')
+        {
+            sgp4s.push(from_tle_lines(lines[i + 1], lines[i + 2], Some(lines[i]))?);
+            i += 3;
         } else {
-            // This is likely a 3 line entry, check length
-            if i + 2 >= lines.len() {
-                break;
-            }
-            // Check that next line 2 lines starts with '1' and '2'
-            if lines[i + 1].starts_with('1') && lines[i + 2].starts_with('2') {
-                let sgp4 = from_tle_lines(lines[i + 1], lines[i + 2], Some(lines[i]))?;
-                sgp4s.push(sgp4);
-                i += 3;
-            } else {
-                i += 1;
-            }
+            i += 1;
         }
     }
     Ok(sgp4s)
@@ -877,15 +819,93 @@ fn parse_tle_catalog(field: &str) -> Option<i32> {
     let first_char = catalog.chars().next()?;
     if first_char.is_ascii_digit() {
         // This is a classic numeric catalog number
-        catalog.parse().ok()
+        parse_tle_digits(catalog)
     } else if first_char.is_ascii_alphabetic() {
-        // This is an Alpha-5 catalog number
+        // This is an Alpha-5 catalog number: a letter and exactly four digits
         let alpha = alpha5_digit(first_char)?;
-        let rest: i32 = catalog[1..].parse().ok()?;
-        Some(alpha * 10000 + rest)
+        let rest = &catalog[1..];
+        if rest.len() != 4 {
+            return None;
+        }
+        Some(alpha * 10000 + parse_tle_digits(rest)?)
     } else {
         None
     }
+}
+
+/// Parse a TLE field of decimal digits only
+///
+/// Rejects signs, spaces and anything else that `str::parse` would accept,
+/// so a field such as `-5` cannot stand in for a two-digit year.
+///
+/// # Arguments
+/// * `field` - The trimmed field text
+///
+/// # Returns
+/// * `Some(n)` - The field value
+/// * `None` - If the field is empty, holds a non-digit, or overflows
+fn parse_tle_digits(field: &str) -> Option<i32> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+/// Parse a TLE decimal field as a finite number
+///
+/// # Arguments
+/// * `field` - The field text, possibly padded with spaces
+///
+/// # Returns
+/// * `Some(value)` - The field value
+/// * `None` - If the field does not parse or is NaN or infinite
+fn parse_tle_float(field: &str) -> Option<f64> {
+    field.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a TLE field with an assumed leading decimal point
+///
+/// Spaces count as zeros, as in python-sgp4, so ` 1234` is 0.01234 and the
+/// digits keep their column positions.
+///
+/// # Arguments
+/// * `field` - The digit columns, for example `0006703` for 0.0006703
+///
+/// # Returns
+/// * `Some(value)` - The value in 0 to 1
+/// * `None` - If a column holds anything other than a digit or space
+fn parse_tle_implied_decimal(field: &str) -> Option<f64> {
+    if !field.bytes().all(|b| b.is_ascii_digit() || b == b' ') {
+        return None;
+    }
+    format!("0.{}", field.replace(' ', "0")).parse().ok()
+}
+
+/// Parse a TLE exponential field (second derivative of mean motion or BSTAR)
+///
+/// The 8 columns are a sign, five digits after an assumed decimal point, an
+/// exponent sign and one exponent digit, so `-11606-4` is -0.11606e-4. A sign
+/// column holds a space, `+` or `-`.
+///
+/// # Arguments
+/// * `field` - The 8-column field
+///
+/// # Returns
+/// * `Some(value)` - The field value
+/// * `None` - If a column holds an unexpected character
+fn parse_tle_exp_field(field: &str) -> Option<f64> {
+    let sign_of = |b: u8| match b {
+        b' ' | b'+' => Some(1),
+        b'-' => Some(-1),
+        _ => None,
+    };
+    let bytes = field.as_bytes();
+    if bytes.len() != 8 || !bytes[7].is_ascii_digit() {
+        return None;
+    }
+    let mantissa = parse_tle_implied_decimal(&field[1..6])?;
+    let exponent = sign_of(bytes[6])? * i32::from(bytes[7] - b'0');
+    Some(f64::from(sign_of(bytes[0])?) * mantissa * powi(10.0, exponent))
 }
 
 /// Converts an Alpha-5 digit to an integer
@@ -987,7 +1007,7 @@ fn format_tle_catalog_number(catalog: i32) -> Result<String, GpError> {
 /// * `Err(GpError)` - If the designator cannot be written as a TLE field
 ///
 /// # Errors
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If the launch number or piece exceeds 3 characters, or the designator is not printable ASCII
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If the year is not a number, the launch number or piece exceeds 3 characters, or the designator is not printable ASCII
 fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
     let intl = intl.trim();
     if intl.is_empty() {
@@ -1009,7 +1029,9 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
             return Err(GpError::InvalidTLEInternationalDesignator);
         }
 
-        let year = year_str.parse::<i32>().unwrap_or(0);
+        let year = year_str
+            .parse::<i32>()
+            .map_err(|_| GpError::InvalidTLEInternationalDesignator)?;
         let yy = ((year % 100) + 100) % 100;
         format!("{:02}{}", yy, rest)
     } else if intl.len() > 8 {
@@ -1025,7 +1047,8 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
 /// Format a TLE epoch from a UTC datetime
 ///
 /// Writes YYDDD.DDDDDDDD: two-digit year and day of year with eight
-/// fractional digits.
+/// fractional digits. The epoch is first rounded to that 1e-8 day grid, so a
+/// time just before midnight or inside a leap second moves to the next day.
 ///
 /// # Arguments
 /// * `epoch` - The epoch datetime
@@ -1035,44 +1058,30 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
 /// * `Err(GpError)` - If the datetime cannot be written as a TLE epoch
 ///
 /// # Errors
-/// * [`GpError::InvalidTLEDateTime`] - If the year is before 1957 or after 2056, or the calendar date or time of day is invalid
+/// * [`GpError::InvalidTLEDateTime`] - If the calendar date or time of day is invalid, or the rounded year is before 1957 or after 2056
 fn format_tle_epoch(epoch: &DateTime) -> Result<String, GpError> {
+    // Round onto the TLE grid, so the written day of year always parses back
+    validate_datetime(epoch).map_err(|_| GpError::InvalidTLEDateTime)?;
+    let rounded = round_to_tle_epoch(epoch).ok_or(GpError::InvalidTLEDateTime)?;
+
     // TLE two-digit years cover 1957-2056
-    if !(1957..=2056).contains(&epoch.year) {
+    if !(1957..=2056).contains(&rounded.year) {
         return Err(GpError::InvalidTLEDateTime);
     }
-
-    // Month indexes the days-per-month table, so the calendar date must be valid
-    validate_datetime(epoch).map_err(|_| GpError::InvalidTLEDateTime)?;
-
-    // TLE years are stored modulo 100
-    let two_digit_year = ((epoch.year % 100) + 100) % 100;
-
-    let is_leap = (epoch.year % 4 == 0 && epoch.year % 100 != 0) || (epoch.year % 400 == 0);
-
-    // Days per month (non-leap year)
-    let days_per_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let two_digit_year = rounded.year % 100;
 
     // Sum complete months to get the integer day of year
-    let mut day_int = epoch.day;
-    for m in 1..epoch.month {
-        let days_this_month = if m == 2 && is_leap {
-            29 // February in leap year
-        } else {
-            days_per_month[(m - 1) as usize]
-        };
-        day_int += days_this_month;
-    }
+    let day_int: i32 = rounded.day
+        + (1..rounded.month)
+            .map(|m| days_in_month(rounded.year, m))
+            .sum::<i32>();
 
-    // Convert clock time to a fractional day
-    let mut second = epoch.second;
-    if second < 0.0 {
-        second = 0.0;
-    }
-    let day_frac = (epoch.hour as f64 * 3600.0 + epoch.minute as f64 * 60.0 + second) / 86400.0;
-    let dayofyr = day_int as f64 + day_frac;
+    // The rounded time of day is a whole number of 1e-8 day ticks
+    let micros_of_day = (rounded.hour as i64 * 3600 + rounded.minute as i64 * 60) * 1_000_000
+        + round(rounded.second * 1e6) as i64;
+    let ticks = micros_of_day / TLE_TICK_MICROS;
 
-    Ok(format!("{:02}{:012.8}", two_digit_year, dayofyr))
+    Ok(format!("{:02}{:03}.{:08}", two_digit_year, day_int, ticks))
 }
 
 /// Format the TLE-printed first derivative of mean motion
@@ -1117,8 +1126,14 @@ fn format_tle_exp(value: f64) -> String {
     let sign = if value < 0.0 { '-' } else { ' ' };
     let magnitude = abs(value);
 
-    // Mantissa in [0.1, 1) so the five digits sit after an implied decimal
+    // Mantissa in [0.1, 1) so the five digits sit after an implied decimal.
+    // Clamp the exponent first so the power of ten cannot overflow or underflow
     let mut exp = floor(log10(magnitude)) as i32 + 1;
+    if exp > 10 {
+        return format!("{}99999+9", sign);
+    } else if exp < -10 {
+        return " 00000+0".to_string();
+    }
     let mantissa = magnitude / powi(10f64, exp);
     let mut digits = round(mantissa * 100000.0) as i32;
 
@@ -1378,8 +1393,8 @@ fn gp_to_tle(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// * [`GpError::InvalidTLEName`] - If a name contains a character that is not printable ASCII
 /// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
 /// * [`GpError::InvalidTLECatalogNumber`] - If a catalog number is negative or greater than 339999
-/// * [`GpError::InvalidTLEDateTime`] - If an epoch year is before 1957 or after 2056, or an epoch calendar date or time of day is invalid
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
+/// * [`GpError::InvalidTLEDateTime`] - If an epoch calendar date or time of day is invalid, or its rounded year is before 1957 or after 2056
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If a designator year is not a number, a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
 /// * [`GpError::InvalidTLELine`] - If a formatted TLE data line is not 68 characters before the checksum
 ///
 /// # Examples
@@ -1434,8 +1449,8 @@ pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// * [`GpError::InvalidTLEName`] - If a name contains a character that is not printable ASCII
 /// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
 /// * [`GpError::InvalidTLECatalogNumber`] - If a catalog number is negative or greater than 339999
-/// * [`GpError::InvalidTLEDateTime`] - If an epoch year is before 1957 or after 2056, or an epoch calendar date or time of day is invalid
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
+/// * [`GpError::InvalidTLEDateTime`] - If an epoch calendar date or time of day is invalid, or its rounded year is before 1957 or after 2056
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If a designator year is not a number, a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
 /// * [`GpError::InvalidTLELine`] - If a formatted TLE data line is not 68 characters before the checksum
 /// * [`GpError::Io`] - If the file cannot be written
 ///
@@ -1603,7 +1618,9 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
     // Iterate through the lines, starting a new record at each CCSDS_OMM_VERS
     for line in omm_kvn_string.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+        // COMMENT lines carry no fields, and a leading one must not become its own record
+        if trimmed.is_empty() || trimmed.to_ascii_uppercase().starts_with("COMMENT") {
             continue;
         }
 
@@ -1796,8 +1813,9 @@ where
 
 /// Clean a KVN value string
 ///
-/// Trim whitespace, strip matching double quotes, and remove optional trailing
-/// units written in square brackets.
+/// Trim whitespace and strip matching double quotes. Trailing units in square
+/// brackets are left for the numeric parsers, so a name such as `NOAA 19 [+]`
+/// keeps its brackets.
 ///
 /// # Arguments
 /// * `value` - The raw value text to the right of the equals sign
@@ -1813,12 +1831,21 @@ fn clean_kvn_value(value: &str) -> String {
         v = v.trim();
     }
 
-    // Strip optional units in square brackets
-    if let Some(idx) = v.find('[') {
-        v = v[..idx].trim();
-    }
-
     v.to_string()
+}
+
+/// Strip optional trailing KVN units from a numeric value
+///
+/// # Arguments
+/// * `value` - A cleaned value, for example `15.5 [rev/day]`
+///
+/// # Returns
+/// * The value without a trailing bracketed unit, for example `15.5`
+fn strip_kvn_units(value: &str) -> &str {
+    match value.rfind('[') {
+        Some(idx) if value.ends_with(']') => value[..idx].trim(),
+        _ => value,
+    }
 }
 
 /// Format one CCSDS KVN keyword and value line
@@ -1863,7 +1890,7 @@ fn trim_decimal_zeros(value: &str) -> String {
 ///
 /// Rounds to 12 decimal places to suppress binary float noise, then drops
 /// trailing zeros. Values between -1 and 1 keep their leading zero
-/// (`0.###`). Zero is written as `0`.
+/// (`0.###`). Zero, and anything that rounds to it, is written as `0`.
 ///
 /// # Arguments
 /// * `value` - The number to format
@@ -1871,12 +1898,12 @@ fn trim_decimal_zeros(value: &str) -> String {
 /// # Returns
 /// * Decimal text suitable for a KVN, XML, or CSV value
 fn format_omm_decimal(value: f64) -> String {
-    if value == 0.0 {
+    // Exact decimal formatting rounds without scaling, so huge values cannot overflow
+    let text = trim_decimal_zeros(&format!("{:.12}", value));
+    if text == "-0" {
         return "0".to_string();
     }
-
-    let rounded = round(value * 1e12) / 1e12;
-    trim_decimal_zeros(&format!("{:.12}", rounded))
+    text
 }
 
 /// Format an OMM scientific-notation number
@@ -3769,6 +3796,10 @@ mod tests {
         assert_eq!(format_omm_decimal(15.72125391), "15.72125391");
         assert_eq!(format_omm_decimal(0.0), "0");
 
+        // Values that round to zero lose their sign, and huge values stay digits
+        assert_eq!(format_omm_decimal(-1e-13), "0");
+        assert_eq!(format_omm_decimal(2e296), format!("{:.0}", 2e296));
+
         // Scientific notation keeps a 0.d mantissa at any magnitude
         assert_eq!(format_omm_sci(3.9221734e-4), "0.39221734E-3");
         assert_eq!(format_omm_sci(-1.1606e-5), "-0.11606E-4");
@@ -4000,6 +4031,12 @@ ISS (ZARYA)
         };
         assert_eq!(err, GpError::InvalidTLEInternationalDesignator);
 
+        let err = match format_tle_intl_des("ABCD-067A") {
+            Err(err) => err,
+            Ok(_) => panic!("expected InvalidTLEInternationalDesignator"),
+        };
+        assert_eq!(err, GpError::InvalidTLEInternationalDesignator);
+
         assert_eq!(format_tle_intl_des("1998-067A").unwrap(), "98067A  ");
         assert_eq!(format_tle_intl_des("2025-286AD").unwrap(), "25286AD ");
         assert_eq!(format_tle_intl_des("2025-001ABC").unwrap(), "25001ABC");
@@ -4022,6 +4059,15 @@ ISS (ZARYA)
             Ok(_) => panic!("expected InvalidOmmField"),
         };
         assert_eq!(err, GpError::InvalidOmmField);
+
+        // Floats must be finite, including the fields SGP4 never reads
+        for value in ["NaN", "inf", "-infinity", "1e400"] {
+            let kvn = format!("MEAN_MOTION_DOT = {value}");
+            assert!(
+                matches!(from_omm_kvn_string(&kvn), Err(GpError::InvalidOmmField)),
+                "{value}"
+            );
+        }
     }
 
     /// Reject OMM epochs that are not a full UTC timestamp
@@ -5246,6 +5292,154 @@ ISS (ZARYA)
                 assert!(!line.is_empty() && line.len() <= 24, "TLE name: {line}");
             }
         }
+    }
+
+    /// Read a 3-line TLE whose name starts with a 1
+    ///
+    /// # Panics
+    /// * If the name is dropped or the entry is read as a 2-line TLE
+    #[test]
+    fn test_tle_name_starting_with_one() {
+        let tle = "\
+1KUNS-PF
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+";
+        let sgp4s = from_tle_string(tle).expect("TLE should parse");
+        assert_eq!(sgp4s.len(), 1);
+        assert_eq!(sgp4s[0].gp.common_name, "1KUNS-PF");
+
+        // The name survives a write and read back
+        let reparsed = from_tle_string(&to_tle_string(&sgp4s).expect("TLE should be written"))
+            .expect("written TLE should parse");
+        assert_eq!(reparsed[0].gp.common_name, "1KUNS-PF");
+    }
+
+    /// Check TLE field strictness
+    ///
+    /// Alpha-5 catalogs need four digits, years must be digits, assumed-decimal
+    /// fields keep their column positions, sign columns take only a space, +
+    /// or -, and a space-signed exponent is accepted.
+    ///
+    /// # Panics
+    /// * If a malformed field is accepted or a valid one is rejected or misread
+    #[test]
+    fn test_tle_field_strictness() {
+        let line1 = "1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921";
+        let line2 = "2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537";
+
+        // Replace columns of a data line and fix its checksum
+        let edit = |line: &str, start: usize, text: &str| {
+            let mut edited = line[..68].to_string();
+            edited.replace_range(start..start + text.len(), text);
+            tle_line_with_checksum(&edited).expect("edited line should be 68 characters")
+        };
+        let parse = |l1: &str, l2: &str| from_tle_lines(l1, l2, None);
+
+        // Malformed catalogs, years and sign columns are rejected
+        assert_eq!(parse_tle_catalog("A-001"), None);
+        assert_eq!(parse_tle_catalog("   A1"), None);
+        assert_eq!(parse_tle_catalog("A0001"), Some(100001));
+        assert!(matches!(
+            parse(&edit(line1, 9, "-5067A"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 18, "-8"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 53, "x11606-4"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(line1, &edit(line2, 26, "1e-5   ")),
+            Err(GpError::InvalidTleLine2)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 33, "       NaN"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+
+        // A leading space in an assumed-decimal field is a zero
+        let sgp4 = parse(line1, &edit(line2, 26, " 006703")).expect("spaced eccentricity");
+        assert_eq!(sgp4.gp.eccentricity, 0.0006703);
+
+        // A space-signed exponent is positive
+        let sgp4 = parse(&edit(line1, 53, " 11606 0"), line2).expect("space-signed exponent");
+        assert!((sgp4.gp.bstar - 0.11606).abs() < 1e-15);
+    }
+
+    /// Round TLE epochs onto the 1e-8 day grid before writing
+    ///
+    /// # Panics
+    /// * If a year-end or leap-second epoch is written as an unparsable day, or
+    ///   an epoch that rounds into 2057 is accepted
+    #[test]
+    fn test_format_tle_epoch_rounding() {
+        let at = |year, second| DateTime {
+            year,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second,
+            timezone: Timezone::UTC,
+        };
+        assert_eq!(
+            format_tle_epoch(&at(2023, 59.999999)).unwrap(),
+            "24001.00000000"
+        );
+        assert_eq!(
+            format_tle_epoch(&at(2024, 59.999999)).unwrap(),
+            "25001.00000000"
+        );
+        assert_eq!(format_tle_epoch(&at(2023, 60.5)).unwrap(), "24001.00000579");
+        assert_eq!(format_tle_epoch(&at(2023, 59.0)).unwrap(), "23365.99998843");
+        assert_eq!(
+            format_tle_epoch(&at(2056, 59.999999)),
+            Err(GpError::InvalidTLEDateTime)
+        );
+    }
+
+    /// Clamp TLE exponential fields that do not fit one exponent digit
+    ///
+    /// # Panics
+    /// * If a huge or tiny value is written as anything but the clamped field
+    #[test]
+    fn test_format_tle_exp_clamp() {
+        assert_eq!(format_tle_exp(-1.1606e-5), "-11606-4");
+        assert_eq!(format_tle_exp(1e308), " 99999+9");
+        assert_eq!(format_tle_exp(-1e20), "-99999+9");
+        assert_eq!(format_tle_exp(1e-320), " 00000+0");
+    }
+
+    /// Parse KVN text with leading COMMENT lines and bracketed names
+    ///
+    /// # Panics
+    /// * If a leading comment breaks parsing or a name loses its brackets
+    #[test]
+    fn test_omm_kvn_comments_and_brackets() {
+        let sgp4s = from_tle_string(
+            "\
+NOAA 19 [+]
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+",
+        )
+        .expect("TLE should parse");
+        let kvn = format!(
+            "COMMENT leading comment\n{}",
+            to_omm_kvn_string(&sgp4s).expect("KVN should be written")
+        );
+        let parsed = from_omm_kvn_string(&kvn).expect("KVN with a leading comment");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].gp.common_name, "NOAA 19 [+]");
+
+        // Numeric fields still accept trailing units
+        let motion: f64 = omm_typed_value(Some("15.5 [rev/day]".to_string()), "MEAN_MOTION")
+            .expect("units are stripped");
+        assert_eq!(motion, 15.5);
     }
 
     /// Use type defaults when a KVN field is missing

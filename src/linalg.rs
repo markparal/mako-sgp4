@@ -1,9 +1,13 @@
 //! Module of small dense linear algebra for least-squares fitting.
 //!
 //! Householder QR reduces a tall weighted Jacobian to a square triangular
-//! factor without forming its normal matrix, a one-sided Jacobi SVD factors
-//! that triangle, and Cholesky factors noise covariances for whitening. All
-//! sizes are compile-time constants, so every factor lives on the stack.
+//! factor without forming its normal matrix, and a one-sided Jacobi SVD
+//! factors that triangle. All sizes are compile-time constants, so every
+//! factor lives on the stack.
+//!
+//! Neither factorization rescales its input. Norms and products of entries
+//! overflow or underflow for entries beyond about 1e75 or below about 1e-75,
+//! so callers pass column-scaled matrices with entries near 1.
 
 // ------------------
 // External Libraries
@@ -71,7 +75,7 @@ const MAX_JACOBI_SWEEPS: usize = 60;
 /// Factors the m x N matrix `a` as Q*R and applies Q^T to `b` at the same
 /// time, so Q is never stored. Both inputs are overwritten. A column that is
 /// already zero on and below the diagonal is left as it is, giving a zero on
-/// the diagonal of R.
+/// the diagonal of R. Entries must be scaled near 1 (see the module notes).
 ///
 /// # Arguments
 /// * `a` - The matrix, one array per row \[m x N\]; overwritten
@@ -150,7 +154,8 @@ pub(crate) fn householder_qr<const N: usize>(a: &mut [[f64; N]], b: &mut [f64]) 
 /// Rotates pairs of columns of `a` until every pair is orthogonal to working
 /// precision; the column norms are then the singular values. One-sided Jacobi
 /// gives the small singular values to high relative accuracy, which the rank
-/// test and the covariance rely on.
+/// test and the covariance rely on. Entries must be scaled near 1 (see the
+/// module notes).
 ///
 /// # Arguments
 /// * `a` - The matrix \[N x N\]

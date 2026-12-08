@@ -150,7 +150,7 @@ pub struct GpMetadata {
 ///
 /// assert_eq!(opts.outlier_cutoff, Some(10.0));
 /// ```
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FitOptions {
     /// Fit epoch; `None` uses the latest observation time. Either way it is
@@ -216,7 +216,7 @@ pub struct FitOptions {
 ///     (result.rms_position * 1000.0, kept)
 /// }
 /// ```
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FitResult {
     /// The fitted element set, initialized and ready to propagate or write out
@@ -799,7 +799,7 @@ pub enum FitPositionNoise {
 ///
 /// assert!(err.to_string().contains("bstar_prior_width"));
 /// ```
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FitError {
     /// The observation at this index has a non-finite value, a time that is
@@ -1025,30 +1025,6 @@ impl Default for FitOptions {
             initial_damping: 1e-3,
             max_damping: 1e10,
             wgs: None,
-        }
-    }
-}
-
-/// Debug output for [`FitError`]
-///
-/// Written by hand because [`FitResult`] holds an [`Sgp4`], which has no
-/// `Debug`; `NotConverged` prints without its result.
-impl fmt::Debug for FitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FitError::InvalidObservation { index } => f
-                .debug_struct("InvalidObservation")
-                .field("index", index)
-                .finish(),
-            FitError::InvalidOptions { field } => f
-                .debug_struct("InvalidOptions")
-                .field("field", field)
-                .finish(),
-            FitError::TooFewObservations => f.write_str("TooFewObservations"),
-            FitError::StartingGuessFailed => f.write_str("StartingGuessFailed"),
-            FitError::Sgp4(err) => f.debug_tuple("Sgp4").field(err).finish(),
-            FitError::Underdetermined => f.write_str("Underdetermined"),
-            FitError::NotConverged(_) => f.write_str("NotConverged(..)"),
         }
     }
 }
@@ -1435,6 +1411,12 @@ const FLOOR_ROUNDS: usize = 4;
 ///
 /// The search halves its step from half the disk radius down to this.
 const FLOOR_SEARCH_STEP: f64 = 1e-8;
+
+/// Most moves of one search inside the floor disk
+///
+/// Each move refits at every probe direction, so the cap bounds the cost of
+/// a long valley. The floor certificate tests move at most 5 times.
+const FLOOR_SEARCH_MOVES: usize = 32;
 
 // ---------
 // Functions
@@ -5655,8 +5637,9 @@ fn certify_at_floor(
 ///    moved to each of [`FLOOR_PROBE_DIRECTIONS`] directions on each ring of
 ///    [`FLOOR_PROBE_RADII`], the other five refit with (a_f, a_g) held.
 /// 4. If no probe's cost is below the search's result by more than the step
-///    test's threshold ([`step_threshold`]), that result is certified.
-///    Otherwise the next round starts from the lowest probe.
+///    test's threshold ([`step_threshold`]), that result is certified,
+///    provided at least one probe had a finite cost. Otherwise the next
+///    round starts from the lowest probe.
 ///
 /// A round from a point outside the disk runs Levenberg-Marquardt from it;
 /// its result is certified if it converges, goes to the next round if it
@@ -5705,6 +5688,7 @@ fn floor_certificate(
         builds += search_builds;
         let threshold = step_threshold(held.cost, rows_b, opts.tolerance);
         let mut better: Option<LmRun> = None;
+        let mut evaluated = false;
         for radius in FLOOR_PROBE_RADII {
             for k in 0..FLOOR_PROBE_DIRECTIONS {
                 let angle = 2.0 * PI * k as f64 / FLOOR_PROBE_DIRECTIONS as f64;
@@ -5713,13 +5697,17 @@ fn floor_certificate(
                 start[2] = radius * sin(angle);
                 let probe = held_eccentricity_run(problem, kept, &start, opts);
                 builds += probe.iterations;
+                evaluated |= probe.cost.is_finite();
                 let lower = probe.cost < held.cost - threshold;
                 if lower && better.as_ref().is_none_or(|b| probe.cost < b.cost) {
                     better = Some(probe);
                 }
             }
         }
+        // With no probe evaluated, as when every ring crosses a branch edge,
+        // nothing outside the disk was compared
         match better {
+            None if !evaluated => return (None, builds),
             None => return (Some(held), builds),
             Some(probe) => x = probe.x,
         }
@@ -5736,7 +5724,8 @@ fn floor_certificate(
 /// [`FLOOR_DISK`]. It moves to the lowest probe that converged and lowers
 /// the cost by more than the step test's threshold ([`step_threshold`]) at
 /// the current point, and otherwise halves the step, from half the disk
-/// radius down to [`FLOOR_SEARCH_STEP`].
+/// radius down to [`FLOOR_SEARCH_STEP`]. It stops after
+/// [`FLOOR_SEARCH_MOVES`] moves.
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -5757,7 +5746,8 @@ fn disk_search(
     let mut best = start;
     let mut builds = 0;
     let mut step = FLOOR_DISK / 2.0;
-    while step >= FLOOR_SEARCH_STEP {
+    let mut moves = 0;
+    while step >= FLOOR_SEARCH_STEP && moves < FLOOR_SEARCH_MOVES {
         let threshold = step_threshold(best.cost, rows_b, opts.tolerance);
         let mut moved: Option<LmRun> = None;
         let heading = atan2(best.x[2], best.x[1]);
@@ -5779,7 +5769,10 @@ fn disk_search(
             }
         }
         match moved {
-            Some(run) => best = run,
+            Some(run) => {
+                best = run;
+                moves += 1;
+            }
             None => step /= 2.0,
         }
     }
@@ -5847,7 +5840,11 @@ fn held_eccentricity_run(
             run.linearization = Some(lin);
             return run;
         };
-        if tangent_converged(&solve, &rows, run.cost, b.len(), opts.tolerance) {
+
+        // As full_rank asks of all seven unknowns, the five free ones must be
+        // determined; the held pair takes the two smallest singular values
+        let free_rank = solve.svd.sigma[UNKNOWNS - 3] >= RANK_TOLERANCE * solve.svd.sigma[0];
+        if free_rank && tangent_converged(&solve, &rows, run.cost, b.len(), opts.tolerance) {
             run.status = LmStatus::Converged;
             run.linearization = Some(lin);
             return run;
@@ -6376,7 +6373,7 @@ fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -
         rem_euclid(deg2rad(gp.argument_of_perigee + gp.mean_anomaly), 2.0 * PI)
     };
     let k = round((n_bar * dt - (u(to) - u(from))) / (2.0 * PI));
-    from.revolution_number_at_epoch + k as i64
+    from.revolution_number_at_epoch.saturating_add(k as i64)
 }
 
 /// Residual of one observation against the fitted propagator
@@ -11641,7 +11638,7 @@ mod tests {
     /// before its epoch moves the rev number by one either way; a fit epoch a
     /// minute after the next ascending node counts that passage, and one a
     /// minute before doesn't. A rev number set in `metadata` is used as
-    /// given.
+    /// given, and one carried from `i64::MAX` saturates.
     ///
     /// # Panics
     /// * If a rev number is off
@@ -11674,6 +11671,14 @@ mod tests {
         opts.metadata.rev_number = Some(42);
         let gp = fit_gp(&[obs], &opts).expect("fits").sgp4.gp;
         assert_eq!(gp.revolution_number_at_epoch, 42);
+        // A carried rev number saturates instead of overflowing
+        let mut from = tle.gp.clone();
+        from.revolution_number_at_epoch = i64::MAX;
+        from.epoch_datetime.month = 1;
+        from.epoch_datetime.day = 1;
+        let mut to = from.clone();
+        to.epoch_datetime.day = 2;
+        assert_eq!(advanced_rev_number(&from, &to), i64::MAX);
     }
 
     /// A stale initial GP set is still the start, and the bad fit shows

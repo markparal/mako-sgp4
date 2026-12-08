@@ -42,7 +42,7 @@ use crate::time::{DateError, DateTime, utc2jday};
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Sgp4 {
     /// WGS model
     pub wgs: Wgs,
@@ -50,10 +50,10 @@ pub struct Sgp4 {
     /// General Perturbation Element Set
     pub gp: GenPerturbElementSet,
 
-    /// Julian date at epoch \[days\]
+    /// Julian date of 0h UTC on the epoch day, ending in .5 \[days\]
     pub jd0: f64,
 
-    /// Fractional Julian date at epoch \[days\]
+    /// Fraction of the epoch's UTC day \[days\]
     pub jdfrac0: f64,
 
     /// Deep space satellite
@@ -147,7 +147,7 @@ pub(crate) struct Branches {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct BrouwerMeanElements {
     /// Orbital inclination \[rad\]
     pub i: f64,
@@ -202,7 +202,7 @@ pub struct BrouwerMeanElements {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct AtmDragParams {
     /// Perigee height \[km\]
     pub hp: f64,
@@ -264,7 +264,7 @@ pub struct AtmDragParams {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct EarthZonalParams {
     /// Rate of change of mean anomaly \[rad / min\]
     pub m_dot: f64,
@@ -300,7 +300,7 @@ pub struct EarthZonalParams {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ThirdBodyParams {
     /// Third body orbital inclination cosine \[\]
     pub cos_i: f64,
@@ -429,7 +429,7 @@ pub struct ThirdBodyParams {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HalfDayResonanceParams {
     /// Greenwich sidereal time at epoch \[rad\]
     pub theta_g: f64,
@@ -492,7 +492,7 @@ pub struct HalfDayResonanceParams {
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct WholeDayResonanceParams {
     /// Greenwich sidereal time at epoch \[rad\]
     pub theta_g: f64,
@@ -545,7 +545,7 @@ pub struct WholeDayResonanceParams {
 /// # References
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Sgp4Error {
     /// Mean motion is less than or equal to zero
@@ -842,6 +842,15 @@ fn initialize(
     let omega0 = deg2rad(gp.argument_of_perigee); // [rad]
     let raan0 = deg2rad(gp.right_ascension_of_ascending_node); // [rad]
     let m0 = deg2rad(gp.mean_anomaly); // [rad]
+
+    // Epoch elements must be physical. Propagation later allows e down to
+    // -0.001 after drag, but an epoch eccentricity must not be negative
+    if !n0_kozai.is_finite() || n0_kozai <= 0.0 {
+        return Err(Sgp4Error::InvalidMeanMotion);
+    }
+    if !(0.0..1.0).contains(&e0) {
+        return Err(Sgp4Error::InvalidMeanEccentricity);
+    }
 
     // Extract GP epoch in Julian day format
     let (jd0, jdfrac0) = utc2jday(&gp.epoch_datetime).map_err(Sgp4Error::InvalidDateTime)?;
@@ -1650,8 +1659,8 @@ fn init_earth_gravity_resonance_wholeday(
 /// angle between TEME and an Earth-fixed frame (neglecting polar motion).
 ///
 /// # Arguments
-/// * `jd0` - Julian day (integer part) \[days\]
-/// * `jdfrac0` - Julian day fraction \[days\]
+/// * `jd0` - Julian date, the larger part of a split date \[days\]
+/// * `jdfrac0` - Remainder of the Julian date \[days\]
 ///
 /// # Returns
 /// * `theta_g` - GMST \[rad\], wrapped to \[0, 2 * pi)
@@ -1732,8 +1741,8 @@ pub fn calc_theta_g(jd0: f64, jdfrac0: f64) -> f64 {
 pub fn sgp4_prop_datetime(sgp4: &Sgp4, datetime: &DateTime) -> Result<StateVector, Sgp4Error> {
     let (jd_prop, jdfrac_prop) = utc2jday(datetime).map_err(Sgp4Error::InvalidDateTime)?;
 
-    // Get minutes since epoch. Subtract whole days and day-fractions separately
-    // to avoid floating-point rounding errors
+    // Get minutes since epoch. Subtract the day parts and day fractions
+    // separately to avoid floating-point rounding errors
     let delta_t = ((jd_prop - sgp4.jd0) + (jdfrac_prop - sgp4.jdfrac0)) * 1440.;
 
     sgp4_prop_delta(sgp4, delta_t)
@@ -2089,20 +2098,20 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     }
 
     // Return position and velocity vectors in the TEME frame
-    e = sqrt(powi(axn, 2) + powi(ayn, 2));
-    let pl = a * (1. - powi(e, 2));
+    // Vallado's form keeps e cos(E) and e sin(E) as products, so e = 0 needs no division
+    let e_cos_ecc_anomaly = axn * cos(e_omega) + ayn * sin(e_omega);
+    let e_sin_ecc_anomaly = axn * sin(e_omega) - ayn * cos(e_omega);
+    let e_squared = powi(axn, 2) + powi(ayn, 2);
+    let pl = a * (1. - e_squared);
     if pl < 0.0 {
         return Err(Sgp4Error::InvalidSemilatusRectum);
     }
-    let cos_ecc_anomaly = (axn * cos(e_omega) + ayn * sin(e_omega)) / e;
-    let sin_ecc_anomaly = (axn * sin(e_omega) - ayn * cos(e_omega)) / e;
-    let r = a * (1. - e * cos_ecc_anomaly);
-    let r_dot = sgp4.wgs.ke * sqrt(a) * e * sin_ecc_anomaly / r;
+    let r = a * (1. - e_cos_ecc_anomaly);
+    let r_dot = sgp4.wgs.ke * sqrt(a) * e_sin_ecc_anomaly / r;
     let r_f_dot = sgp4.wgs.ke * sqrt(pl) / r;
-    let cos_u =
-        a / r * (cos(e_omega) - axn + ayn * (e * sin_ecc_anomaly) / (1. + sqrt(1. - powi(e, 2))));
-    let sin_u =
-        a / r * (sin(e_omega) - ayn - axn * (e * sin_ecc_anomaly) / (1. + sqrt(1. - powi(e, 2))));
+    let beta = sqrt(1. - e_squared);
+    let cos_u = a / r * (cos(e_omega) - axn + ayn * e_sin_ecc_anomaly / (1. + beta));
+    let sin_u = a / r * (sin(e_omega) - ayn - axn * e_sin_ecc_anomaly / (1. + beta));
     let u = atan2(sin_u, cos_u);
     let delta_r = sgp4.wgs.k2 / (2. * pl) * (1. - powi(cos(i), 2)) * cos(2. * u);
     let delta_u = -sgp4.wgs.k2 / (4. * powi(pl, 2)) * (7. * powi(cos(i), 2) - 1.) * sin(2. * u);
@@ -2111,10 +2120,7 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     let delta_r_dot = -sgp4.wgs.k2 * n / pl * (1. - powi(cos(i), 2)) * sin(2. * u);
     let delta_r_f_dot = sgp4.wgs.k2 * n / pl
         * ((1. - powi(cos(i), 2)) * cos(2. * u) - 3. / 2. * (1. - 3. * powi(cos(i), 2)));
-    let rk = r
-        * (1.
-            - 3. / 2. * sgp4.wgs.k2 * sqrt(1. - powi(e, 2)) / powi(pl, 2)
-                * (3. * powi(cos(i), 2) - 1.))
+    let rk = r * (1. - 3. / 2. * sgp4.wgs.k2 * beta / powi(pl, 2) * (3. * powi(cos(i), 2) - 1.))
         + delta_r;
     if rk < 1.0 {
         return Err(Sgp4Error::SatelliteDecayed);
@@ -2491,8 +2497,8 @@ mod tests {
     ///
     /// # Arguments
     /// * `datetime` - Parsed Vallado calendar stamp
-    /// * `jd0` - Integer Julian day of the TLE epoch
-    /// * `jdfrac0` - Fractional Julian day of the TLE epoch
+    /// * `jd0` - Julian date of 0h UTC on the TLE epoch day
+    /// * `jdfrac0` - Fraction of the TLE epoch's UTC day
     /// * `t_mins` - Minutes from epoch for this row
     ///
     /// # Returns
@@ -2637,6 +2643,16 @@ mod tests {
             init_sgp4(&gp, None),
             Err(Sgp4Error::InvalidMeanMotion)
         ));
+        for mean_motion in [-15.5, f64::NAN, f64::INFINITY] {
+            let gp = GenPerturbElementSet {
+                mean_motion,
+                ..gp.clone()
+            };
+            assert!(matches!(
+                init_sgp4(&gp, None),
+                Err(Sgp4Error::InvalidMeanMotion)
+            ));
+        }
 
         let mut sgp4 = iss_sgp4();
         sgp4.brouwer0.n = 0.0;
@@ -2648,10 +2664,24 @@ mod tests {
 
     /// Reject a mean eccentricity outside 0 to 1
     ///
+    /// Initialization rejects any negative epoch eccentricity, while
+    /// propagation keeps Vallado's -0.001 tolerance.
+    ///
     /// # Panics
-    /// * If propagation accepts an eccentricity of 1.5 or -0.5
+    /// * If initialization accepts -0.0005, 1.0 or NaN, or propagation accepts 1.5 or -0.5
     #[test]
     fn test_invalid_mean_eccentricity() {
+        for eccentricity in [-0.0005, 1.0, f64::NAN] {
+            let gp = GenPerturbElementSet {
+                eccentricity,
+                ..iss_sgp4().gp
+            };
+            assert!(matches!(
+                init_sgp4(&gp, None),
+                Err(Sgp4Error::InvalidMeanEccentricity)
+            ));
+        }
+
         let mut sgp4 = iss_sgp4();
         sgp4.brouwer0.e = 1.5;
         assert!(matches!(

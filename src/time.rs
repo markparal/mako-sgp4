@@ -39,8 +39,6 @@ use crate::math::{floor, round};
 /// assert_eq!(datetime.year, 2000);
 /// assert_eq!(datetime.timezone, Timezone::UTC);
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, PartialEq, Copy)]
 pub struct DateTime {
     /// The year
@@ -92,12 +90,10 @@ pub struct DateTime {
 /// let err = utc2jday(&datetime).unwrap_err();
 /// assert_eq!(err, DateError::DateTooEarly);
 /// ```
-///
-/// # References
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DateError {
-    /// The provided date is before October 10th, 1582 (Gregorian calendar adoption)
+    /// The provided date is before October 15th, 1582 (Gregorian calendar adoption)
     DateTooEarly,
 
     /// The day of year is invalid (less than 1 or greater than 365/366)
@@ -129,8 +125,6 @@ pub enum DateError {
 ///
 /// assert_eq!(tz_utc, Timezone::default());
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Timezone {
@@ -153,7 +147,7 @@ pub enum Timezone {
 impl fmt::Display for DateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DateError::DateTooEarly => f.write_str("the provided date is before October 10th, 1582 (Gregorian calendar adoption)"),
+            DateError::DateTooEarly => f.write_str("the provided date is before October 15th, 1582 (Gregorian calendar adoption)"),
             DateError::InvalidDayOfYear => f.write_str("the day of year is invalid (less than 1 or greater than 365/366)"),
             DateError::DateNotUTC => f.write_str("the datetime is not in UTC"),
             DateError::InvalidCalendarDate => f.write_str("the month is outside 1-12 or the day is outside the days in that month"),
@@ -173,7 +167,7 @@ impl core::error::Error for DateError {}
 ///
 /// A TLE epoch has eight decimals of a day, so one tick is 1e-8 day, which is
 /// exactly 864 microseconds.
-const TLE_TICK_MICROS: i64 = 864;
+pub(crate) const TLE_TICK_MICROS: i64 = 864;
 
 /// Number of TLE epoch ticks in a day
 ///
@@ -263,7 +257,7 @@ fn is_leap_year(year: i32) -> bool {
 ///
 /// # Returns
 /// * `days` - The number of days in the month, or 0 if the month is out of range
-fn days_in_month(year: i32, month: i32) -> i32 {
+pub(crate) fn days_in_month(year: i32, month: i32) -> i32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -335,7 +329,7 @@ pub(crate) fn round_to_microseconds(datetime: &DateTime) -> Option<(DateTime, i6
 /// * `datetime` - A datetime that passes [`validate_datetime`]
 ///
 /// # Returns
-/// * `Some(DateTime)` - The datetime on the TLE grid, at most 432 microseconds away
+/// * `Some(DateTime)` - The datetime on the TLE grid, at most 432.5 microseconds away
 /// * `None` - If carrying would overflow the year
 pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
     // Microseconds into the day, then the nearest tick of 864 microseconds
@@ -371,18 +365,18 @@ pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
 /// Convert a datetime in UTC to Julian date (JD) format.
 ///
 /// The Julian date is a continuous count of days since 4713-01-01 12:00:00 BCE (Julian calendar).
-/// This function converts a UTC datetime to Julian date format, valid for any date after
-/// October 10th, 1582 (Gregorian calendar adoption).
+/// This function converts a UTC datetime to Julian date format, valid for any date on or after
+/// October 15th, 1582 (Gregorian calendar adoption).
 ///
 /// # Arguments
 /// * `utc_datetime` - The datetime as a [`DateTime`] structure (in UTC)
 ///
 /// # Returns
-/// * `Ok((jd, jdfrac))` - Julian day (integer part) and day fraction
+/// * `Ok((jd, jdfrac))` - Julian date of the preceding 0h UTC (ending in .5) and the fraction of the UTC day
 /// * `Err(DateError)` - If the datetime is invalid for conversion
 ///
 /// # Errors
-/// * `DateError::DateTooEarly` - If the date is before October 10th, 1582
+/// * `DateError::DateTooEarly` - If the date is before October 15th, 1582
 /// * `DateError::DateNotUTC` - If the datetime is not in UTC
 /// * `DateError::InvalidCalendarDate` - If the month or day is out of range
 /// * `DateError::InvalidTimeOfDay` - If the hour, minute, or second is out of range
@@ -403,7 +397,7 @@ pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
 ///     timezone: Timezone::UTC,
 /// };
 ///
-/// // Convert to Julian date (integer day and day fraction)
+/// // Convert to Julian date (JD at the preceding 0h UTC and the day fraction)
 /// let (jd, jdfrac) = utc2jday(&datetime).unwrap();
 ///
 /// // Assert JD 2451545.0
@@ -417,24 +411,15 @@ pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
 pub fn utc2jday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
     let (mjd, mjdfrac) = utc2mjday(utc_datetime)?;
 
-    // Modify MJD to be JD
-    let mut jd: f64 = mjd + 2400000.5;
-    let mut jdfrac: f64 = mjdfrac;
-
-    // Make JD whole
-    if !(0.0..1.0).contains(&jdfrac) {
-        jd += floor(jdfrac);
-        jdfrac = jdfrac - floor(jdfrac);
-    }
-
-    Ok((jd, jdfrac))
+    // JD = MJD + 2400000.5; the half day stays in jd, as in Vallado's jday
+    Ok((mjd + 2400000.5, mjdfrac))
 }
 
 /// Convert a datetime in UTC to Modified Julian date (MJD) format.
 ///
 /// The Modified Julian date is a continuous count of days since 1858-11-17 00:00:00 CE.
 /// MJD is related to Julian Date (JD) by: MJD = JD - 2400000.5
-/// This function is valid for any date after October 10th, 1582 (Gregorian calendar adoption).
+/// This function is valid for any date on or after October 15th, 1582 (Gregorian calendar adoption).
 ///
 /// # Arguments
 /// * `utc_datetime` - The datetime as a [`DateTime`] structure (in UTC)
@@ -444,7 +429,7 @@ pub fn utc2jday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
 /// * `Err(DateError)` - If the datetime is invalid for conversion
 ///
 /// # Errors
-/// * `DateError::DateTooEarly` - If the date is before October 10th, 1582
+/// * `DateError::DateTooEarly` - If the date is before October 15th, 1582
 /// * `DateError::DateNotUTC` - If the datetime is not in UTC
 /// * `DateError::InvalidCalendarDate` - If the month or day is out of range
 /// * `DateError::InvalidTimeOfDay` - If the hour, minute, or second is out of range
@@ -485,10 +470,10 @@ pub fn utc2mjday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
     // Verify calendar and clock fields are in range
     validate_datetime(utc_datetime)?;
 
-    // Verify date is after Oct 10th, 1582
+    // Verify date is on or after Oct 15th, 1582
     if utc_datetime.year < 1582
         || (utc_datetime.year == 1582 && utc_datetime.month < 10)
-        || (utc_datetime.year == 1582 && utc_datetime.month == 10 && utc_datetime.day < 10)
+        || (utc_datetime.year == 1582 && utc_datetime.month == 10 && utc_datetime.day < 15)
     {
         return Err(DateError::DateTooEarly);
     }
@@ -954,8 +939,8 @@ mod tests {
 
     /// Convert known UTC datetimes to Julian dates
     ///
-    /// Covers a 20th century date, a 21st century date, the year 2000, a date
-    /// and a date before Gregorian adoption.
+    /// Covers a 20th century date, a 21st century date, the year 2000 and
+    /// the day before Gregorian adoption.
     ///
     /// # Panics
     /// * If a conversion misses the expected Julian date or the expected error
@@ -1024,11 +1009,11 @@ mod tests {
             jd3_total
         );
 
-        // Test date too early (before Oct 10, 1582)
+        // Test date too early (before Oct 15, 1582)
         let datetime4 = DateTime {
             year: 1582,
             month: 10,
-            day: 9,
+            day: 14,
             hour: 12,
             minute: 0,
             second: 0.0,
@@ -1038,15 +1023,15 @@ mod tests {
         let result = utc2jday(&datetime4);
         assert!(
             result.is_err(),
-            "Should return error for date before Oct 10, 1582"
+            "Should return error for date before Oct 15, 1582"
         );
         assert_eq!(result.unwrap_err(), DateError::DateTooEarly);
     }
 
     /// Convert known UTC datetimes to Modified Julian dates
     ///
-    /// Covers a 20th century date, a 21st century date, the year 2000, a date
-    /// and a date before Gregorian adoption.
+    /// Covers a 20th century date, a 21st century date, the year 2000, the
+    /// first Gregorian day and the day before it.
     ///
     /// # Panics
     /// * If a conversion misses the expected Modified Julian date or the expected error
@@ -1115,11 +1100,11 @@ mod tests {
             mjd3_total
         );
 
-        // Test date too early (before Oct 10, 1582)
+        // Test date too early (before Oct 15, 1582)
         let datetime4 = DateTime {
             year: 1582,
             month: 10,
-            day: 9,
+            day: 14,
             hour: 12,
             minute: 0,
             second: 0.0,
@@ -1128,9 +1113,18 @@ mod tests {
         let result = utc2mjday(&datetime4);
         assert!(
             result.is_err(),
-            "Should return error for date before Oct 10, 1582"
+            "Should return error for date before Oct 15, 1582"
         );
         assert_eq!(result.unwrap_err(), DateError::DateTooEarly);
+
+        // The first Gregorian day converts: 1582-10-15 is MJD -100840
+        let datetime5 = DateTime {
+            day: 15,
+            ..datetime4
+        };
+        let (mjd5, mjdfrac5) = utc2mjday(&datetime5).expect("first Gregorian day is valid");
+        assert_eq!(mjd5, -100840.0);
+        assert_eq!(mjdfrac5, 0.5);
     }
 
     /// Convert a year and day-of-year into a UTC datetime

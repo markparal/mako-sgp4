@@ -103,7 +103,7 @@ mako-sgp4 is `#![no_std]` and needs only `alloc`, so it builds for bare-metal ta
 
 ## WebAssembly
 
-mako-sgp4 compiles to WebAssembly so it can run in a web browser. The [`wasm/`](wasm/) directory contains JavaScript bindings for TLE and OMM KVN parsing, propagation, and ground tracks. Build them with wasm-pack:
+mako-sgp4 compiles to WebAssembly so it can run in a web browser. The [`wasm/`](wasm/) directory contains JavaScript bindings for TLE and OMM KVN parsing and writing, propagation, ground tracks, and GP fitting. Build them with wasm-pack:
 
 ```bash
 cd wasm
