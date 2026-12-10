@@ -1,12 +1,13 @@
 //! Module for fitting a general perturbations element set to timestamped
-//! states and positions.
+//! observations.
 //!
-//! [`fit_gp`] fits a GP element set to timestamped TEME states and
-//! positions. The public types describe the fit's input and output:
-//! observations ([`FitObservation`]) with optional measurement noise, options
+//! [`fit_gp`] fits a GP element set to timestamped observations. The public
+//! types describe the fit's input and output: observations
+//! ([`FitObservation`]) with optional measurement noise, options
 //! ([`FitOptions`]), and the result ([`FitResult`]) or error ([`FitError`]).
 //! Each observation pairs a time with a [`FitMeasurement`], so one fit can
-//! mix kinds of measurement. Observations are built with
+//! mix kinds of measurement. The supported kinds are TEME full states and
+//! TEME positions. Observations are built with
 //! [`new_fit_observation`] and options from [`FitOptions::default`] with
 //! fields assigned, because the fit structs are `#[non_exhaustive]`.
 //!
@@ -24,6 +25,58 @@
 //! eccentricity floor, the outlier rejection (a pre-screen of gross
 //! errors before the first fit, then passes that reject and refit), and the
 //! finish: the covariance, the output element set and the residuals.
+//!
+//! # Choosing the data
+//!
+//! The arc length that predicts best depends on the orbit. Measured on one
+//! week of real ephemerides, the error of the next day's prediction stops
+//! improving at about 2 to 3 days of data for LEO (0.6 to 0.9 km), 0.5 to 1
+//! day for GPS (0.2 to 0.25 km, growing to 1.1 km at 5 days as SGP4's
+//! lunisolar terms drift from the truth) and about 2 days for inclined
+//! geosynchronous orbits (1.5 km). 12-hour HEO and geostationary orbits
+//! were not measured. Sampling more densely than every few minutes mostly
+//! costs time: it shrinks the covariance but not the actual error.
+//!
+//! - **A single state** fixes where the satellite is at its own time, so fit
+//!   it at an epoch near that time, the default. One more than a day from
+//!   `FitOptions::epoch` needs more data or a tighter B* prior, or the fit
+//!   returns [`FitError::Underdetermined`].
+//! - **B\* from little data.** A single state or a short arc says little
+//!   about drag, so B\* stays near the prior center, 0 by default. A
+//!   ballistic-coefficient estimate gives a better center:
+//!   B\* = rho0 * B / 2, with B = C_d * A / m \[m^2/kg\] and
+//!   rho0 = 0.157 kg/m^2/ER (Vallado), the 2.461e-8 kg/m^3 reference density
+//!   times one Earth radius.
+//! - **Sparse positions**, such as one or two optical points per night, never
+//!   give three positions close enough to start from, so they need
+//!   `FitOptions::initial_guess`; without it the fit returns
+//!   [`FitError::StartingGuessFailed`].
+//! - **Maneuvers.** One GP set can't describe the orbit before and after a
+//!   burn, so a fit across one returns a compromise with a large
+//!   `rms_position` and no error. With known maneuver times, split the
+//!   observations at each one and fit each segment separately. Without them,
+//!   an RMS well above what is typical for the orbit class is the warning
+//!   sign, and a plot of in-track residuals against time shows a kink at the
+//!   maneuver.
+//! - **Leap seconds** are not handled: an arc that spans one is 1 s off after
+//!   it, as SGP4 itself is.
+//!
+//! # Judging the result
+//!
+//! `rms_position` and the prediction error against held-out data are the
+//! measures to trust. The covariance is the formal least-squares covariance,
+//! which assumes independent errors; SGP4's model error is correlated in
+//! time, so it is optimistic, more so the denser the sampling and the longer
+//! the arc. On real orbits at a 10-minute spacing, the actual position error
+//! inside the arc is about 11 times the formal sigma over 1 day and 25 times
+//! over 5 days; one day of LEO states every 10 s is about 70 times
+//! optimistic, every minute about 28 times and every 20 minutes about 7
+//! times. No covariance describes prediction beyond the fit arc.
+//!
+//! A near-circular orbit's eccentricity below 1e-6 is resolved only to
+//! SGP4's floor there, which SGP4 applies at each propagation time. Such a
+//! fit is checked point by point around the floor, which can take up to
+//! about 380 Jacobian builds in all instead of the usual handful.
 
 // ------------------
 // External Libraries
@@ -166,7 +219,8 @@ pub struct FitOptions {
     pub metadata: GpMetadata,
 
     /// Center of the B* prior \[1/ER\]; `None` uses the initial GP set's B*,
-    /// or else 0. Must be finite if set
+    /// or else 0. Must be finite if set. A ballistic-coefficient estimate is
+    /// B* = rho0 * C_d * A / (2 m), with rho0 = 0.157 kg/m^2/ER
     pub bstar_prior_center: Option<f64>,
 
     /// One-sigma width of the B* prior \[1/ER\], finite and positive; default 1e-2
@@ -211,9 +265,9 @@ pub struct FitOptions {
 /// use mako_sgp4::FitResult;
 ///
 /// // Summarize a fit: position RMS in meters and the number kept
-/// fn summarize(result: &FitResult) -> (f64, usize) {
+/// fn summarize(result: &FitResult) -> (Option<f64>, usize) {
 ///     let kept = result.residuals.len() - result.rejected.len();
-///     (result.rms_position * 1000.0, kept)
+///     (result.rms_position.map(|rms| rms * 1000.0), kept)
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -222,8 +276,10 @@ pub struct FitResult {
     /// The fitted element set, initialized and ready to propagate or write out
     pub sgp4: Sgp4,
 
-    /// Unweighted RMS of the 3D position residuals over kept observations \[km\]
-    pub rms_position: f64,
+    /// Unweighted RMS of the 3D position residuals over kept observations
+    /// \[km\]; `None` if no kept observation has a position, which no current
+    /// [`FitMeasurement`] kind allows
+    pub rms_position: Option<f64>,
 
     /// Unweighted RMS of the 3D velocity residuals over kept observations
     /// \[km/s\]; `None` if no kept observation has a velocity
@@ -238,12 +294,14 @@ pub struct FitResult {
 
     /// Covariance of the fitted unknowns, with the data's information scaled
     /// by `variance_factor` and the B* prior's left as given (unscaled for a
-    /// single state). Order and units:
+    /// single state). It assumes independent errors, so on real data it is
+    /// optimistic (see the [module docs](crate::fit)). Order and units:
     /// n (Kozai) \[rad/min\], a_f, a_g, chi, psi \[\], lambda \[rad\], B* \[1/ER\]
     pub covariance: [[f64; 7]; 7],
 
-    /// Retrograde factor, +1 or -1, which defines a_f, a_g, chi and psi in
-    /// the covariance
+    /// Retrograde factor, which defines a_f, a_g, chi, psi and lambda in the
+    /// covariance: +1 if the starting orbit is at or below 90 deg
+    /// inclination, else -1, kept for the whole fit
     pub retrograde_factor: f64,
 
     /// Variance factor of the fit; `None` with no degrees of freedom (a
@@ -265,25 +323,27 @@ pub struct FitResult {
 /// use mako_sgp4::FitResidual;
 ///
 /// // Radial position error of one observation, in meters
-/// fn radial_meters(residual: &FitResidual) -> f64 {
-///     residual.position_ric[0] * 1000.0
+/// fn radial_meters(residual: &FitResidual) -> Option<f64> {
+///     residual.position_ric.map(|ric| ric[0] * 1000.0)
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FitResidual {
-    /// Position residual in TEME \[km\]
-    pub position: [f64; 3],
+    /// Position residual in TEME \[km\]; `None` for an observation without a
+    /// position, which no current [`FitMeasurement`] kind is
+    pub position: Option<[f64; 3]>,
 
-    /// Velocity residual in TEME \[km/s\]; `None` for a position-only observation
+    /// Velocity residual in TEME \[km/s\]; `None` for an observation without a
+    /// velocity
     pub velocity: Option<[f64; 3]>,
 
-    /// Position residual in radial, in-track, cross-track axes \[km\]
-    pub position_ric: [f64; 3],
+    /// Position residual in radial, in-track, cross-track axes \[km\]; `None`
+    /// when `position` is
+    pub position_ric: Option<[f64; 3]>,
 
     /// TEME velocity residual rotated into the RIC axes \[km/s\]; not the rate
-    /// of change of the RIC position error. `None` for a position-only
-    /// observation
+    /// of change of the RIC position error. `None` when `velocity` is
     pub velocity_ric: Option<[f64; 3]>,
 }
 
@@ -306,8 +366,8 @@ struct CheckedObservation {
 
 /// Equinoctial orbital elements
 ///
-/// The six orbital unknowns of the fit, in the form of equation 1 of the fit
-/// plan. With retrograde factor f_r (+1 for inclination up to 90 degrees, -1
+/// The six orbital unknowns of the fit (Eqs. 9.1.1-9.1.4 of the math spec).
+/// With retrograde factor f_r (+1 for inclination up to 90 degrees, -1
 /// above), they relate to the classical elements by
 ///
 /// - a_f = e*cos(w + f_r*O), a_g = e*sin(w + f_r*O)
@@ -409,9 +469,8 @@ struct Candidate {
 
 /// Starting point of the Levenberg-Marquardt fit
 ///
-/// The result of algorithm steps 2 and 3 of the fit plan, except the
-/// pre-screen of step 2.7 ([`pre_screen`]): the starting elements, B*0, the
-/// held branches, and the noise model fixed for the fit.
+/// The starting elements, B*0, held branches, and noise model fixed for the
+/// fit (Sections 9.3, 9.4, and 9.7 of the math spec), before [`pre_screen`].
 #[derive(Clone)]
 struct StartingGuess {
     /// Mean equinoctial elements at the fit epoch, n the Kozai mean motion
@@ -456,7 +515,7 @@ struct StartingGuess {
 /// observations and their noise factors, the time of each observation from
 /// the epoch, the retrograde factor, the branch choices the run holds, and the
 /// B* prior. The unknowns are x = (n, a_f, a_g, chi, psi, lambda, B*),
-/// equation 1 of the fit plan, with n the Kozai mean motion in rad/min.
+/// Eq. (9.1.1) of the math spec, with n the Kozai mean motion in rad/min.
 struct LmProblem<'a> {
     /// The checked observations, in input order
     pub observations: &'a [CheckedObservation],
@@ -489,8 +548,8 @@ struct LmProblem<'a> {
 
 /// Linearized least-squares problem at one iterate
 ///
-/// Equations 6 and 7 of the fit plan: the column-scaled Jacobian A~ = A*D^-1
-/// reduced by QR to its 7 x 7 triangle R and factored as R = U*S*V^T. Every
+/// Eqs. (9.5.6) and (9.6.1)-(9.6.2) of the math spec: the column-scaled
+/// Jacobian A~ = A*D^-1 reduced by QR to its 7 x 7 triangle R and factored as
 /// damped step, the Gauss-Newton test step and the gradient come from these
 /// factors, so a rejected step costs no new factorization.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -520,7 +579,7 @@ struct LmRun {
     /// iterate, n in rad/min and B* in 1/ER
     pub x: [f64; 7],
 
-    /// Cost J(x), equation 4 of the fit plan; infinite if the starting point
+    /// Cost J(x), Eq. (9.5.1) of the math spec; infinite if the starting point
     /// couldn't be evaluated
     pub cost: f64,
 
@@ -875,8 +934,8 @@ enum CheckedMeasurement {
 
 /// Noise factor of one observation
 ///
-/// Equation 3 of the fit plan: the lower-triangular L_j, with a positive
-/// diagonal, of the total noise covariance R_j = L_j*L_j^T. The variant
+/// Eqs. (9.3.1)-(9.3.3) of the math spec: the lower-triangular L_j, with a
+/// positive diagonal, of the total noise covariance R_j = L_j*L_j^T. The variant
 /// matches the observation's measurement: position then velocity for a full
 /// state, position alone for a position.
 // A state factor is 288 bytes against 72 for a position; boxing it would
@@ -897,7 +956,7 @@ enum NoiseFactor {
 /// iterate as the best so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LmStatus {
-    /// The Gauss-Newton step passed the step test (equation 7)
+    /// The Gauss-Newton step passed the step test (Eq. 9.6.7 of the math spec)
     Converged,
 
     /// `max_iterations` Jacobian builds without passing the step test
@@ -1098,15 +1157,15 @@ const MIN_OUTLIER_CUTOFF: f64 = 3.0;
 
 /// Cutoff of the gross-outlier pre-screen, c_gross
 ///
-/// Algorithm step 2.7 of the fit plan: an observation whose normalized
-/// residual against the starting candidate is above this multiple of
-/// max(median, 1) is left out of the first Levenberg-Marquardt run.
+/// Section 9.9 of the math spec: an observation whose normalized residual
+/// against the starting candidate is above this multiple of max(median, 1)
+/// is left out of the first Levenberg-Marquardt run.
 const GROSS_OUTLIER_FACTOR: f64 = 100.0;
 
 /// Most outlier passes of a fit
 ///
-/// Algorithm step 6.6 of the fit plan: a rejected set still changing after
-/// this many refits is oscillating.
+/// Section 9.9 of the math spec: a rejected set still changing after this
+/// many refits is oscillating.
 const MAX_OUTLIER_PASSES: usize = 10;
 
 /// Position residual at or below which an observation is never rejected \[km\]
@@ -1415,7 +1474,8 @@ const FLOOR_SEARCH_STEP: f64 = 1e-8;
 /// Most moves of one search inside the floor disk
 ///
 /// Each move refits at every probe direction, so the cap bounds the cost of
-/// a long valley. The floor certificate tests move at most 5 times.
+/// a long valley; a search that reaches it fails the certificate. The floor
+/// certificate tests move at most 5 times.
 const FLOOR_SEARCH_MOVES: usize = 32;
 
 // ---------
@@ -1464,9 +1524,9 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// Fit a general perturbations element set to timestamped observations
 ///
 /// Finds the GP element set whose SGP4 propagation best matches the
-/// observations in weighted least squares: TEME full states and positions,
-/// mixed freely, each weighted by SGP4's model error plus its own measurement
-/// noise. The fit runs in equinoctial elements plus B*, starts from
+/// observations in weighted least squares. Any mix of the [`FitMeasurement`]
+/// kinds is accepted, each weighted by SGP4's model error plus its own
+/// measurement noise. The fit runs in equinoctial elements plus B*, starts from
 /// `opts.initial_guess` or from the data, holds the SGP4 branches its start
 /// chooses, and also fits the other side of any branch edge its result is
 /// against or near, keeping the better side. Unless `opts.outlier_cutoff` is
@@ -1486,8 +1546,9 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// covariance: it assumes independent errors, so it is optimistic for dense
 /// data, because SGP4's model error is correlated in time. The residual RMS
 /// and the prediction error against held-out data are better measures of a
-/// GP set's accuracy. Leap seconds are not handled: an arc that spans one is
-/// 1 s off after it, as SGP4 itself is.
+/// GP set's accuracy. The [module docs](crate::fit) give measured arc lengths,
+/// covariance optimism, and advice on single states, sparse data, maneuvers,
+/// leap seconds and near-circular orbits.
 ///
 /// # Arguments
 /// * `observations` - The observations, in any order, repeated times allowed
@@ -1557,12 +1618,12 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// let result = fit_gp(&observations, &opts).unwrap();
 ///
 /// // The fit reproduces the TLE's orbit to well under a meter
-/// assert!(result.rms_position < 1e-3);
+/// assert!(result.rms_position.unwrap() < 1e-3);
 /// assert!(result.rms_velocity.unwrap() < 1e-6);
 /// assert_eq!(result.sgp4.gp.satellite_catalog_number, 25544);
 /// assert_eq!(result.residuals.len(), observations.len());
 /// assert!(result.residuals[1].velocity.is_none());
-/// assert!(result.residuals[0].position_ric[0].abs() < 1e-3);
+/// assert!(result.residuals[0].position_ric.unwrap()[0].abs() < 1e-3);
 /// assert!(result.residuals[0].velocity_ric.is_some());
 /// assert!(result.rejected.is_empty());
 /// assert!(result.covariance[0][0] > 0.0);
@@ -1608,8 +1669,8 @@ pub fn fit_gp(observations: &[FitObservation], opts: &FitOptions) -> Result<FitR
 
 /// Validate the fit input
 ///
-/// Algorithm step 1 of the fit plan: the options, then each observation in
-/// order, then the set as a whole, stopping at the first failure.
+/// Section 9.2 of the math spec: validates the options, then each observation
+/// in order, then the set as a whole, stopping at the first failure.
 ///
 /// # Arguments
 /// * `observations` - The input observations
@@ -1941,12 +2002,12 @@ fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Option<[[f64; N]
 
 /// Noise factor of one observation
 ///
-/// Equation 3 of the fit plan: L_j with L_j*L_j^T = R_j = R_sensor,j +
-/// sigma_model^2 * M_j, where M_j = diag(I3, n0^2 * I3) for a state and I3
-/// for a position, and R_sensor,j = F*F^T from [`checked_noise_factor`]. The
-/// velocity term n0 * sigma_model keeps position and velocity weights
-/// consistent in every orbit regime, because a position error sigma on an
-/// orbit goes with about n * sigma of velocity error.
+/// Eqs. (9.3.1)-(9.3.3) of the math spec: L_j with L_j*L_j^T = R_j and
+/// R_j = R_sensor,j + sigma_model^2 * M_j, where M_j = diag(I3, n0^2 * I3) for
+/// a state and I3 for a position, and R_sensor,j = F*F^T from
+/// [`checked_noise_factor`]. The velocity term n0 * sigma_model keeps position
+/// and velocity weights consistent in every orbit regime, because a position
+/// error sigma on an orbit goes with about n * sigma of velocity error.
 ///
 /// L_j comes from [`stacked_factor`], not from a Cholesky of the sum, which
 /// can fail in floating point when the measurement noise is many orders of
@@ -2000,7 +2061,7 @@ fn noise_factors(observations: &[CheckedObservation], n0: f64) -> Vec<NoiseFacto
 
 /// Normalized residual of one observation
 ///
-/// Equation 3 of the fit plan: rho_j = |L_j^-1 * y_j| / sqrt(m_j), the
+/// Eq. (9.3.4) of the math spec: rho_j = |L_j^-1 * y_j| / sqrt(m_j), the
 /// whitened residual's norm per measured component, so a full state and a
 /// position with the same error in every component score the same.
 ///
@@ -2086,9 +2147,9 @@ fn julian_date(datetime: &DateTime) -> Option<(f64, f64)> {
 
 /// Convert equinoctial elements to classical elements
 ///
-/// Implements equation 9 of the fit plan. The special cases are exact zeros
-/// only: e = 0 sets the argument of perigee to 0, and chi = psi = 0 sets the
-/// node to 0, which covers both degenerate inclinations (i = 0 for f_r = +1,
+/// Implements Eqs. (9.1.11)-(9.1.14) of the math spec. The special cases are
+/// exact zeros only: e = 0 sets the argument of perigee to 0, and chi = psi = 0
+/// sets the node to 0, which covers both degenerate inclinations (i = 0 for f_r = +1,
 /// i = 180 degrees for f_r = -1). A small nonzero value needs no threshold,
 /// because any argument of perigee gives the same orbit when the mean anomaly
 /// is consistent with it.
@@ -2327,8 +2388,8 @@ fn fit_epoch(observation_times: &[DateTime], epoch: Option<&DateTime>) -> Option
 
 /// Starting guess of the fit
 ///
-/// Algorithm steps 2 and 3 of the fit plan, except the pre-screen of step
-/// 2.7. With an initial GP set, its state at the fit epoch is the only
+/// Sections 9.3 and 9.4 of the math spec (without the pre-screen, which is in
+/// [`pre_screen`]). With an initial GP set, its state at the fit epoch is the only
 /// candidate. Without one, [`data_candidates`] builds up to 3 independent
 /// candidates from the data, n0 is set from their mean motions, and the
 /// candidate with the lowest median normalized residual over every
@@ -2429,7 +2490,7 @@ fn starting_guess(
 
 /// Center of the B* prior, B*0
 ///
-/// Algorithm step 2.1 of the fit plan: `bstar_prior_center` if set, otherwise
+/// Section 9.5 of the math spec: `bstar_prior_center` if set, otherwise
 /// the initial GP set's B*, otherwise 0. It is also the starting B* of every
 /// candidate.
 ///
@@ -2480,10 +2541,10 @@ fn element_set(
 
 /// Mean elements whose SGP4 state at an epoch matches a target state
 ///
-/// Algorithm step 2.4 of the fit plan. The loop solves e(x) = e_target, where
-/// e(x) is the osculating equinoctial elements of SGP4's state at the epoch
-/// from mean elements x, by Broyden's method. Starting from x_0 = e_target and
-/// a Jacobian estimate J = I, each step solves J*d = e_target - e(x_k) and
+/// Section 9.4 (Eqs. 9.4.7-9.4.11) of the math spec. The loop solves
+/// e(x) = e_target, where e(x) is the osculating equinoctial elements of SGP4's
+/// state at the epoch from mean elements x, by Broyden's method. Starting from
+/// x_0 = e_target and a Jacobian estimate J = I, each step solves J*d = e_target - e(x_k) and
 /// tries x_k + s*d. With J = I that is the classical fixed-point step, which
 /// converges fast wherever SGP4's periodic offset barely depends on the
 /// elements; every trial SGP4 can evaluate, accepted or not, then updates J
@@ -2722,7 +2783,7 @@ fn wrap_pi(angle: f64) -> f64 {
 
 /// Fixed-point result at the fit epoch for a state at another time
 ///
-/// Algorithm step 2.4 of the fit plan, for a source state not at the epoch:
+/// Section 9.4 of the math spec, for a source state not at the epoch:
 /// run [`fixed_point`] at the state's time, propagate the result to the
 /// epoch, and run it again there. A state exactly at the epoch needs only
 /// the second loop.
@@ -2761,7 +2822,7 @@ fn guess_at_epoch(
 
 /// Starting candidates built from the data
 ///
-/// Algorithm steps 2.2 and 2.3 of the fit plan, without an initial GP set.
+/// Section 9.4 of the math spec, without an initial GP set.
 /// Full states at distinct times come first, in the order of
 /// [`state_order`]; then triples of positions from [`triple_options`] and
 /// [`triple_velocity`], until there are [`MAX_CANDIDATES`]. Middle points are
@@ -2944,9 +3005,9 @@ fn triple_guess(
 
 /// Order in which full states become candidates
 ///
-/// Algorithm step 2.2 of the fit plan: least stated position noise first (the
-/// trace of the position block of the measurement-noise covariance, 0
-/// without noise), then nearest the epoch, then input order.
+/// Least stated position noise first (the trace of the position block of the
+/// measurement-noise covariance, 0 without noise), then nearest the epoch,
+/// then input order (Section 9.4 of the math spec).
 ///
 /// # Arguments
 /// * `observations` - The checked observations
@@ -3037,10 +3098,9 @@ fn triple_window(observations: &[CheckedObservation], mu: f64) -> f64 {
 
 /// Triples to try around a middle point, best first
 ///
-/// Algorithm step 2.3.1 of the fit plan. The usable legs on each side are the
-/// available points within the time window whose separation from the middle
-/// point is below half of [`TRIPLE_SPAN_CAP`] and whose time passes
-/// [`leg_timing_ok`]. In the balanced pass, a middle point whose widest
+/// The usable legs on each side are the available points within the time window
+/// whose separation from the middle point is below half of [`TRIPLE_SPAN_CAP`]
+/// and whose time passes [`leg_timing_ok`]. In the balanced pass, a middle point whose widest
 /// usable leg on one side is more than [`TRIPLE_LEG_BALANCE`] times the
 /// widest on the other sits too near an end of the data and gets no triple.
 /// The pairs of legs come from [`leg_pairs`].
@@ -3191,7 +3251,7 @@ fn leg_pairs(left: &[(usize, f64)], right: &[(usize, f64)], balanced: bool) -> V
 
 /// Velocity at the middle of three positions
 ///
-/// Algorithm steps 2.3.2 to 2.3.5 of the fit plan. The triple must pass four
+/// Section 9.4 (Eqs. 9.4.1-9.4.6) of the math spec. The triple must pass four
 /// checks: consistent direction (r1 x r2 and r2 x r3 point the same way),
 /// coplanarity (r2 within [`TRIPLE_COPLANAR_TOLERANCE`] of the plane of r1
 /// and r3), the span cap (theta_12 + theta_23 below [`TRIPLE_SPAN_CAP`]),
@@ -3265,7 +3325,7 @@ fn separation(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 
 /// Whether a leg's time fits its separation
 ///
-/// Algorithm step 2.3.4 of the fit plan. Separations come from geometry
+/// Eq. (9.4.6) of the math spec. Separations come from geometry
 /// alone, so two positions one orbit plus 10 degrees apart look like
 /// positions 10 degrees apart. The leg's time must be within
 /// [`TRIPLE_TIMING_FACTOR`] of theta/sqrt(mu/r^3), with r the mean radius of
@@ -3531,7 +3591,7 @@ fn observation_score(
 /// Whitened residual of one observation against a propagated state
 ///
 /// L_j^-1 * y_j, with y_j observed minus computed: the observation's rows of
-/// W^(1/2)*y in equation 5 of the fit plan.
+/// W^(1/2)*y in Eq. (9.5.4) of the math spec.
 ///
 /// # Arguments
 /// * `measurement` - The checked measurement
@@ -3792,9 +3852,9 @@ fn live_branches(branches: &Branches) -> Branches {
 
 /// Whitened residuals and the B* prior row at a point
 ///
-/// The vector b of equation 5 of the fit plan: L_j^-1*(z_j - h_j(x)) for each
+/// The vector b of Eq. (9.5.4) of the math spec: L_j^-1*(z_j - h_j(x)) for each
 /// kept observation in the order given, then the prior row
-/// (B*0 - B*)/sigma_B. Its squared norm is the cost J(x) of equation 4.
+/// (B*0 - B*)/sigma_B. Its squared norm is the cost J(x) of Eq. (9.5.1).
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -3829,7 +3889,7 @@ fn whitened_residuals(
 
 /// Finite-difference steps for every unknown
 ///
-/// Equation 5 of the fit plan: h_k = c*s_k from the current point. The scale
+/// Table 26 of the math spec: h_k = c*s_k from the current point. The scale
 /// of n is min(|n|, 1/tau_max), so the phase step h_n*tau stays at most c on
 /// long arcs; chi and psi have c_node times the node vector's length, held
 /// between its floor and 1; a_f, a_g and lambda have scale 1; B* has
@@ -3859,7 +3919,7 @@ fn difference_steps(x: &[f64; UNKNOWNS], tau_max: f64) -> [f64; UNKNOWNS] {
 
 /// Jacobian of the whitened residuals by finite differences
 ///
-/// Builds A of equation 5 of the fit plan, A = -db/dx, one column per
+/// Builds A of Eq. (9.5.4) of the math spec, A = -db/dx, one column per
 /// unknown. Each column is a central difference with the held branches
 /// forced, so a difference across an edge sees no jump; where SGP4 fails at
 /// the point at -h or +h, the 3-point one-sided difference on the other side
@@ -3975,8 +4035,8 @@ fn difference_column(
 
 /// Linearize the least-squares problem at one iterate
 ///
-/// Equations 6 and 7 of the fit plan. Each column of A is scaled to unit
-/// norm (a zero column keeps D_kk = 1, so no NaN enters the factorization),
+/// Eqs. (9.5.6) and (9.6.1)-(9.6.2) of the math spec. Each column of A is scaled
+/// to unit norm (a zero column keeps D_kk = 1, so no NaN enters the factorization),
 /// the scaled A~ and b are reduced by Householder QR to the 7 x 7 R, and R is
 /// factored by SVD. A~^T*A~ is never formed.
 ///
@@ -4029,7 +4089,7 @@ fn full_rank(lin: &Linearization) -> bool {
     lin.svd.sigma[UNKNOWNS - 1] >= RANK_TOLERANCE * lin.svd.sigma[0]
 }
 
-/// Step test of equation 7 of the fit plan
+/// Step test of Eq. (9.6.7) of the math spec
 ///
 /// The Gauss-Newton step's squared Mahalanobis length, sum of c_i^2, must be
 /// at most [`step_threshold`]. It fails when the Jacobian is rank deficient,
@@ -4086,8 +4146,7 @@ fn step_threshold(cost: f64, rows: usize, tolerance: f64) -> f64 {
 /// * `mu` - The new damping
 ///
 /// # References
-/// - H. B. Nielsen, "Damping Parameter in Marquardt's Method," IMM-REP-1999-05,
-///   Technical University of Denmark, 1999
+/// - [H. B. Nielsen, "Damping Parameter in Marquardt's Method," IMM-REP-1999-05, Informatics and Mathematical Modelling, Technical University of Denmark, 1999](https://www2.imm.dtu.dk/pubdb/pubs/648-full.html)
 fn damping_after_accept(mu: f64, gain: f64) -> f64 {
     let t = 2.0 * gain - 1.0;
     (mu * (1.0 - t * t * t).max(1.0 / 3.0)).max(f64::MIN_POSITIVE)
@@ -4095,10 +4154,10 @@ fn damping_after_accept(mu: f64, gain: f64) -> f64 {
 
 /// Levenberg-Marquardt fit of the unknowns to the kept observations
 ///
-/// Algorithm steps 4 and 5 of the fit plan, holding the branch choices of
+/// Sections 9.5-9.7 of the math spec, holding the branch choices of
 /// `problem`. Each iteration builds the Jacobian at the current point with
 /// the held branches forced, linearizes, and first tests the Gauss-Newton
-/// step (equation 7); if it passes, the run has converged at the current
+/// step (Eq. 9.6.7); if it passes, the run has converged at the current
 /// point. Otherwise damped steps from the same factors are tried, with mu
 /// raised by nu (which doubles) after each rejection, until one lowers the
 /// cost: a step is accepted if its gain ratio r, the actual over the
@@ -4944,8 +5003,8 @@ fn removed_direction(svd: &Svd<UNKNOWNS>, j: usize) -> bool {
 /// Damped step, held to the active edges' targets if there are any
 ///
 /// With no active edges this is the ordinary damped step, and its predicted
-/// reduction is delta~^T*(mu*delta~ + g~) (equation 7), which has no
-/// cancellation. With active edges the step is delta_p + P*w, w the damped
+/// reduction is delta~^T*(mu*delta~ + g~) (Eq. 9.6.4 of the math spec), which
+/// has no cancellation. With active edges the step is delta_p + P*w, w the damped
 /// least-squares solution of S*V^T*P*w = c - S*V^T*delta_p, skipping the
 /// directions the edges remove ([`removed_direction`]); its predicted
 /// reduction is [`model_reduction`].
@@ -4996,8 +5055,8 @@ fn edge_step(
 
 /// Step test along the active edges
 ///
-/// Equation 7 for the Gauss-Newton step confined to the edges, from the
-/// current point and without the move onto the targets: the squared length
+/// Eq. (9.6.7) of the math spec for the Gauss-Newton step confined to the edges,
+/// from the current point and without the move onto the targets: the squared length
 /// sum of tangent_j^2 over the directions the edges keep. The move onto the
 /// targets is left out because it goes uphill, away from an optimum across
 /// the edge, which would make the test pass too early. The test fails while
@@ -5632,7 +5691,8 @@ fn certify_at_floor(
 /// rounds. A round from a point inside the disk:
 /// 1. Holds (a_f, a_g) and fits the other five unknowns
 ///    ([`held_eccentricity_run`]); they must pass the step test.
-/// 2. Searches inside the disk for a lower point ([`disk_search`]).
+/// 2. Searches inside the disk for a lower point ([`disk_search`]); a
+///    search that reaches its move cap fails the certificate.
 /// 3. Probes outside the disk: from the search's result with (a_f, a_g)
 ///    moved to each of [`FLOOR_PROBE_DIRECTIONS`] directions on each ring of
 ///    [`FLOOR_PROBE_RADII`], the other five refit with (a_f, a_g) held.
@@ -5684,8 +5744,11 @@ fn floor_certificate(
         if held.status != LmStatus::Converged {
             return (None, builds);
         }
-        let (held, search_builds) = disk_search(problem, kept, held, opts);
+        let (searched, search_builds) = disk_search(problem, kept, held, opts);
         builds += search_builds;
+        let Some(held) = searched else {
+            return (None, builds);
+        };
         let threshold = step_threshold(held.cost, rows_b, opts.tolerance);
         let mut better: Option<LmRun> = None;
         let mut evaluated = false;
@@ -5724,8 +5787,8 @@ fn floor_certificate(
 /// [`FLOOR_DISK`]. It moves to the lowest probe that converged and lowers
 /// the cost by more than the step test's threshold ([`step_threshold`]) at
 /// the current point, and otherwise halves the step, from half the disk
-/// radius down to [`FLOOR_SEARCH_STEP`]. It stops after
-/// [`FLOOR_SEARCH_MOVES`] moves.
+/// radius down to [`FLOOR_SEARCH_STEP`]. It gives up after
+/// [`FLOOR_SEARCH_MOVES`] moves, since the search hasn't finished there.
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit
@@ -5735,13 +5798,14 @@ fn floor_certificate(
 ///
 /// # Returns
 /// * `(best, builds)` - The lowest converged held run found, `start` if none
-///   is lower, and the Jacobian builds of every probe
+///   is lower, or `None` if the move cap was reached first; and the
+///   Jacobian builds of every probe
 fn disk_search(
     problem: &LmProblem,
     kept: &[usize],
     start: LmRun,
     opts: &FitOptions,
-) -> (LmRun, usize) {
+) -> (Option<LmRun>, usize) {
     let rows_b = residual_rows(problem, kept);
     let mut best = start;
     let mut builds = 0;
@@ -5776,7 +5840,8 @@ fn disk_search(
             None => step /= 2.0,
         }
     }
-    (best, builds)
+    let finished = step < FLOOR_SEARCH_STEP;
+    (finished.then_some(best), builds)
 }
 
 /// Levenberg-Marquardt with the eccentricity vector held
@@ -5898,7 +5963,7 @@ fn eccentricity(x: &[f64; UNKNOWNS]) -> f64 {
 
 /// Gross outliers set aside before the first fit
 ///
-/// Algorithm step 2.7 of the fit plan. With rejection on, every observation
+/// Section 9.9 of the math spec. With rejection on, every observation
 /// whose normalized residual against the starting candidate is above
 /// [`GROSS_OUTLIER_FACTOR`] times max(median, 1) is set aside, or above the
 /// cutoff if that is larger, so the pre-screen is never stricter than the
@@ -5944,7 +6009,7 @@ fn pre_screen(
 
 /// Outlier passes after a converged fit
 ///
-/// Algorithm step 6 of the fit plan. Each pass scores every input
+/// Section 9.9 (Eq. 9.9.1) of the math spec. Each pass scores every input
 /// observation against the current fit ([`outlier_scores`]) and flags those
 /// above `cutoff` times max(median, 1) whose residual is above numerical
 /// noise. The passes stop, keeping the current fit, when the flagged set is
@@ -6139,7 +6204,7 @@ fn kept_indices(count: usize, rejected: &[usize]) -> Vec<usize> {
 
 /// Finish a fit at its solution
 ///
-/// Algorithm step 7 of the fit plan, except the status: the covariance and
+/// Section 9.10 of the math spec, except the status: the covariance and
 /// rank test ([`fit_covariance`]), the output element set
 /// ([`output_element_set`]), the returned propagator, and every residual and
 /// RMS value from that propagator. `rejected` is empty and `iterations` is 0;
@@ -6174,19 +6239,18 @@ fn finish(
         .collect::<Result<Vec<_>, _>>()?;
 
     // Unweighted RMS values over the kept observations
-    let position_sq: f64 = kept
-        .iter()
-        .map(|&j| dot(&residuals[j].position, &residuals[j].position))
-        .sum();
-    let velocities: Vec<f64> = kept
-        .iter()
-        .filter_map(|&j| residuals[j].velocity.map(|v| dot(&v, &v)))
-        .collect();
-    let rms_velocity = (!velocities.is_empty())
-        .then(|| sqrt(velocities.iter().sum::<f64>() / velocities.len() as f64));
+    let rms = |part: fn(&FitResidual) -> Option<[f64; 3]>| {
+        let squares: Vec<f64> = kept
+            .iter()
+            .filter_map(|&j| part(&residuals[j]).map(|d| dot(&d, &d)))
+            .collect();
+        (!squares.is_empty()).then(|| sqrt(squares.iter().sum::<f64>() / squares.len() as f64))
+    };
+    let rms_position = rms(|res| res.position);
+    let rms_velocity = rms(|res| res.velocity);
     Ok(FitResult {
         sgp4,
-        rms_position: sqrt(position_sq / kept.len() as f64),
+        rms_position,
         rms_velocity,
         residuals,
         rejected: Vec::new(),
@@ -6199,7 +6263,7 @@ fn finish(
 
 /// Covariance of the unknowns at a solution
 ///
-/// Algorithm steps 7.1 to 7.3 and equation 8 of the fit plan, from a fresh
+/// Section 9.10 (Eqs. 9.10.1-9.10.2) of the math spec, from a fresh
 /// Jacobian at the solution with the held branches forced. The rank test is
 /// the one of the LM loop ([`full_rank`]). sigma_0^2 = J/(rows - p), with the
 /// prior row counted; the returned covariance is
@@ -6260,7 +6324,7 @@ fn fit_covariance(
 /// Inverse of the information matrix from a linearization
 ///
 /// (A^T*A)^-1 = D^-1*V*S^-2*V^T*D^-1, from the SVD of the column-scaled
-/// triangle (equation 8 of the fit plan).
+/// triangle (Section 9.10 of the math spec).
 ///
 /// # Arguments
 /// * `lin` - The linearization, of full rank
@@ -6282,8 +6346,8 @@ fn inverse_information(lin: &Linearization) -> [[f64; UNKNOWNS]; UNKNOWNS] {
 
 /// Output element set at a solution
 ///
-/// Algorithm steps 7.4 and 7.5 of the fit plan: the classical elements
-/// (equation 9) and B* at the fit epoch; ndot/2 and nddot/6 from the initial
+/// Section 9.10 of the math spec: the classical elements
+/// (Eqs. 9.1.11-9.1.14) and B* at the fit epoch; ndot/2 and nddot/6 from the initial
 /// GP set, or 0; each metadata field from `opts.metadata`, else the initial
 /// GP set, else the default (empty name and designator, catalog number 0,
 /// classification `U`, element set and rev numbers 0). A rev number from the
@@ -6348,7 +6412,7 @@ fn output_element_set(
 
 /// Rev number of an element set carried to another epoch
 ///
-/// Equation 10 of the fit plan: with u = w + M the mean argument of latitude
+/// Eq. (9.10.3) of the math spec: with u = w + M the mean argument of latitude
 /// of each set in [0, 2*pi), k = round((n_bar*dt - (u1 - u0))/(2*pi))
 /// ascending-node passages between the epochs, forward or back, where n_bar
 /// is the mean of the two mean motions and dt the time from the first epoch
@@ -6378,7 +6442,7 @@ fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -
 
 /// Residual of one observation against the fitted propagator
 ///
-/// Algorithm step 7.6 of the fit plan: observed minus computed in TEME, and
+/// Eq. (9.10.4) of the math spec: observed minus computed in TEME, and
 /// rotated into the RIC axes of the fitted state, R = r/|r|,
 /// C = (r x v)/|r x v|, I = C x R.
 ///
@@ -6403,15 +6467,15 @@ fn fit_residual(sgp4: &Sgp4, obs: &CheckedObservation) -> Result<FitResidual, Fi
             position, velocity, ..
         } => {
             let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - v[k]);
-            (*position, Some(dv))
+            (Some(*position), Some(dv))
         }
-        CheckedMeasurement::Position { position, .. } => (*position, None),
+        CheckedMeasurement::Position { position, .. } => (Some(*position), None),
     };
-    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - r[k]);
+    let dr = position.map(|p| core::array::from_fn(|k| p[k] - r[k]));
     Ok(FitResidual {
         position: dr,
         velocity,
-        position_ric: ric(&dr),
+        position_ric: dr.map(|d| ric(&d)),
         velocity_ric: velocity.map(|dv| ric(&dv)),
     })
 }
@@ -7168,7 +7232,7 @@ mod tests {
     /// The default options have the documented values and validate
     ///
     /// # Panics
-    /// * If a default differs from the plan or fails validation
+    /// * If a default differs from the documented value or fails validation
     #[test]
     fn test_default_options() {
         let opts = FitOptions::default();
@@ -7642,7 +7706,7 @@ mod tests {
     /// L_j reproduces the measurement noise plus the model-error term
     ///
     /// # Panics
-    /// * If L_j*L_j^T differs from equation 3 or a velocity sigma is off
+    /// * If L_j*L_j^T differs from Eqs. (9.3.1)-(9.3.2) of the math spec or a velocity sigma is off
     #[test]
     fn test_noise_factor_model() {
         // No measurement noise: velocity sigma n0 * sigma_model, about 1.1 m/s
@@ -7829,7 +7893,7 @@ mod tests {
         }
     }
 
-    /// Orekit cross-check TLEs O1 to O5 (fit plan, Validation)
+    /// Orekit cross-check TLEs O1 to O5 (Section 9.11 of the math spec)
     ///
     /// The element sets of Orekit's TLE generation tests, used as data only;
     /// no Orekit code is used.
@@ -9520,7 +9584,7 @@ mod tests {
         assert!(on_held_side(&problem, &x));
     }
 
-    /// Finite-difference steps follow equation 5 of the fit plan
+    /// Finite-difference steps follow Table 26 of the math spec
     ///
     /// # Panics
     /// * If a step has the wrong scale
@@ -9826,9 +9890,9 @@ mod tests {
                 Err(err) => panic!("{days} days: {err:?}"),
             };
             assert!(
-                result.rms_position < 1e-6,
+                result.rms_position.expect("positions") < 1e-6,
                 "{days} days: {}",
-                result.rms_position
+                result.rms_position.expect("positions")
             );
             assert!(result.rejected.is_empty());
         }
@@ -11338,9 +11402,16 @@ mod tests {
         match fit_gp(&obs, &opts) {
             Err(FitError::NotConverged(result)) => {
                 assert!(result.iterations >= 1);
-                assert!(result.rms_position > 100.0, "{}", result.rms_position);
+                assert!(
+                    result.rms_position.expect("positions") > 100.0,
+                    "{}",
+                    result.rms_position.expect("positions")
+                );
             }
-            Ok(result) => panic!("converged, RMS {} km", result.rms_position),
+            Ok(result) => panic!(
+                "converged, RMS {} km",
+                result.rms_position.expect("positions")
+            ),
             Err(err) => panic!("{err:?}"),
         }
     }
@@ -11386,7 +11457,11 @@ mod tests {
 
         let result = fit_gp(&obs, &opts).expect("fits");
         assert!(result.sgp4.deep_space);
-        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        assert!(
+            result.rms_position.expect("positions") < 1e-6,
+            "{}",
+            result.rms_position.expect("positions")
+        );
         assert_eq!(result.variance_factor, None);
     }
 
@@ -11702,15 +11777,26 @@ mod tests {
         opts.initial_guess = Some(t.gp.clone());
         match fit_gp(&obs, &opts) {
             Err(FitError::NotConverged(result)) => {
-                assert!(result.rms_position > 100.0, "{}", result.rms_position);
+                assert!(
+                    result.rms_position.expect("positions") > 100.0,
+                    "{}",
+                    result.rms_position.expect("positions")
+                );
                 assert!(result.variance_factor.expect("dof") > 1e3);
             }
-            Ok(result) => panic!("converged, RMS {} km", result.rms_position),
+            Ok(result) => panic!(
+                "converged, RMS {} km",
+                result.rms_position.expect("positions")
+            ),
             Err(err) => panic!("{err:?}"),
         }
         opts.initial_guess = None;
         let result = fit_gp(&obs, &opts).expect("fits from the data");
-        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        assert!(
+            result.rms_position.expect("positions") < 1e-6,
+            "{}",
+            result.rms_position.expect("positions")
+        );
     }
 
     /// Residuals and RMS values come from the returned propagator
@@ -11752,27 +11838,29 @@ mod tests {
                 } => {
                     let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
                     let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - fitted.velocity[k]);
-                    assert_eq!(res.position, dr);
+                    assert_eq!(res.position, Some(dr));
                     assert_eq!(res.velocity, Some(dv));
                     sum_v += dot(&dv, &dv);
                     count_v += 1;
                 }
                 FitMeasurement::Position { position, .. } => {
                     let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
-                    assert_eq!(res.position, dr);
+                    assert_eq!(res.position, Some(dr));
                     assert_eq!(res.velocity, None);
                     assert_eq!(res.velocity_ric, None);
                 }
             }
-            sum_r += dot(&res.position, &res.position);
-            assert!(abs(norm(&res.position_ric) - norm(&res.position)) < 1e-12);
+            let position = res.position.expect("position");
+            let position_ric = res.position_ric.expect("position");
+            sum_r += dot(&position, &position);
+            assert!(abs(norm(&position_ric) - norm(&position)) < 1e-12);
         }
-        let ric = result.residuals[moved].position_ric;
+        let ric = result.residuals[moved].position_ric.expect("position");
         assert!(abs(ric[0] - 1.0) < 0.05, "{ric:?}");
         assert!(abs(ric[1]) < 0.05 && abs(ric[2]) < 0.05, "{ric:?}");
         let rms_r = sqrt(sum_r / obs.len() as f64);
         let rms_v = sqrt(sum_v / count_v as f64);
-        assert!(abs(result.rms_position - rms_r) <= 1e-14 * rms_r);
+        assert!(abs(result.rms_position.expect("positions") - rms_r) <= 1e-14 * rms_r);
         assert!(abs(result.rms_velocity.expect("states") - rms_v) <= 1e-14 * rms_v);
         assert!(result.rejected.is_empty());
     }
@@ -11813,9 +11901,9 @@ mod tests {
                 panic!("states only");
             };
             let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
-            assert_eq!(res.position, dr);
+            assert_eq!(res.position, Some(dr));
         }
-        assert!(result.rms_position > 1.0);
+        assert!(result.rms_position.expect("positions") > 1.0);
     }
 
     /// The edge cases of the observation count
@@ -11827,7 +11915,7 @@ mod tests {
     /// with an initial GP set are underdetermined.
     ///
     /// # Panics
-    /// * If an outcome differs from the fit plan's table
+    /// * If an edge case has an unexpected outcome
     #[test]
     fn test_fit_edge_cases() {
         let t = truth(2);
@@ -11881,7 +11969,11 @@ mod tests {
         let t = truth(2);
         let clean = observe_every(&t, TRUTH_DAY, 1.0, 11, false);
         let result = fit_gp(&clean, &FitOptions::default()).expect("noise-free pass");
-        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        assert!(
+            result.rms_position.expect("positions") < 1e-6,
+            "{}",
+            result.rms_position.expect("positions")
+        );
         let mut noisy = clean.clone();
         let mut rng = 7;
         for o in noisy.iter_mut() {
@@ -11891,10 +11983,14 @@ mod tests {
             }
         }
         let result = fit_gp(&noisy, &FitOptions::default()).expect("noisy pass");
-        assert!(result.rms_position < 0.3, "{}", result.rms_position);
+        assert!(
+            result.rms_position.expect("positions") < 0.3,
+            "{}",
+            result.rms_position.expect("positions")
+        );
     }
 
-    /// Inverse of the information matrix at a point, P of equation 8
+    /// Inverse of the unscaled information matrix at a point, (A^T*A)^-1
     ///
     /// From a fresh Jacobian at `x` with the noise model the starting guess
     /// sets, unscaled by the variance factor.
@@ -12040,7 +12136,11 @@ mod tests {
         ] {
             let obs = observe(&t, source, true);
             let result = fit_gp(&[obs], &epoch_opts(TRUTH_DAY)).expect("fits");
-            assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+            assert!(
+                result.rms_position.expect("positions") < 1e-6,
+                "{}",
+                result.rms_position.expect("positions")
+            );
             assert_eq!(result.variance_factor, None);
         }
     }
@@ -12084,9 +12184,9 @@ mod tests {
             let result = fit_gp(&obs, &opts).expect(name);
             assert!(result.rejected.is_empty(), "{name}: {:?}", result.rejected);
             assert!(
-                result.rms_position < 1e-6,
+                result.rms_position.expect("positions") < 1e-6,
                 "{name}: {}",
-                result.rms_position
+                result.rms_position.expect("positions")
             );
             for (k, res) in result.residuals.iter().enumerate() {
                 assert_eq!(res.velocity.is_some(), is_state(k), "{name}");
@@ -12264,7 +12364,11 @@ mod tests {
                 *noise = Some(FitPositionNoise::Covariance(diagonal([0.01, 0.01, 0.0])));
             }
         });
-        assert!(singular.rms_position < 1e-6, "{}", singular.rms_position);
+        assert!(
+            singular.rms_position.expect("positions") < 1e-6,
+            "{}",
+            singular.rms_position.expect("positions")
+        );
     }
 
     /// Measurement noise below the model error changes little; far above, it down-weights
@@ -12472,7 +12576,11 @@ mod tests {
         assert_eq!(pre_screen(&setup.checked, &setup.guess, &opts), [0]);
         let result = fit_gp(&obs, &opts).expect("fits");
         assert!(result.rejected.is_empty(), "{:?}", result.rejected);
-        assert!(result.rms_position < 1e-6, "{}", result.rms_position);
+        assert!(
+            result.rms_position.expect("positions") < 1e-6,
+            "{}",
+            result.rms_position.expect("positions")
+        );
     }
 
     /// The pre-screen respects the rejection limits and the switch
@@ -12602,7 +12710,8 @@ mod tests {
         let result = fit_gp(&obs, &iss_opts(&t)).expect("fits");
         assert_eq!(result.rejected, [50]);
         let residual = &result.residuals[50];
-        assert!(norm(&residual.position) < 1e-6, "{:?}", residual.position);
+        let position = residual.position.expect("position");
+        assert!(norm(&position) < 1e-6, "{position:?}");
         let dv = norm(&residual.velocity.expect("a state"));
         assert!(abs(dv - 0.1) < 1e-6, "{dv}");
 
@@ -12901,7 +13010,7 @@ mod tests {
         };
         let result = fit_gp(&obs, &off).expect("fits");
         assert!(result.rejected.is_empty());
-        assert!(result.rms_position > on.rms_position);
+        assert!(result.rms_position.expect("positions") > on.rms_position.expect("positions"));
     }
 
     /// The pre-screen is never stricter than the cutoff
@@ -13076,9 +13185,9 @@ mod tests {
                     result.iterations
                 );
                 assert!(
-                    result.rms_position < bound,
+                    result.rms_position.expect("positions") < bound,
                     "{name} {days} d: {}",
-                    result.rms_position
+                    result.rms_position.expect("positions")
                 );
                 let factor = result.variance_factor.expect("dof");
                 assert!(factor < 1.0, "{name} {days} d: {factor}");
@@ -13206,9 +13315,9 @@ mod tests {
                     .map(|o| distance(&result.sgp4, &full.sgp4, &o.datetime))
                     .fold(0.0, f64::max);
                 assert!(
-                    apart < full.rms_position,
+                    apart < full.rms_position.expect("positions"),
                     "{name} {days} d: {apart} vs {}",
-                    full.rms_position
+                    full.rms_position.expect("positions")
                 );
             }
         }

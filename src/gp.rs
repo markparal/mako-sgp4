@@ -541,8 +541,10 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     gp.epoch_datetime = dayofyr2utc(epoch_year, epoch_day).map_err(|_| GpError::InvalidTleEpoch)?;
 
     // 1st derivative of mean motion [revs/day^2]
-    gp.first_derivative_of_mean_motion =
-        parse_tle_float(&line1[33..43]).ok_or(GpError::InvalidTleLine1)? * 2.0;
+    gp.first_derivative_of_mean_motion = parse_tle_float(&line1[33..43])
+        .map(|v| v * 2.0)
+        .filter(|v| v.is_finite())
+        .ok_or(GpError::InvalidTleLine1)?;
 
     // 2nd derivative of mean motion [revs/days^3]
     gp.second_derivative_of_mean_motion =
@@ -562,10 +564,8 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     }
 
     // Element set number
-    gp.element_set_number = line1[64..68]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    gp.element_set_number =
+        parse_tle_digits(line1[64..68].trim()).ok_or(GpError::InvalidTleLine1)?;
 
     // Inclination [degs]
     gp.inclination = parse_tle_float(&line2[8..16]).ok_or(GpError::InvalidTleLine2)?;
@@ -587,10 +587,9 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     gp.mean_motion = parse_tle_float(&line2[52..63]).ok_or(GpError::InvalidTleLine2)?;
 
     // Revolution number at epoch
-    gp.revolution_number_at_epoch = line2[63..68]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.revolution_number_at_epoch = parse_tle_digits(line2[63..68].trim())
+        .map(i64::from)
+        .ok_or(GpError::InvalidTleLine2)?;
 
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
@@ -1807,6 +1806,13 @@ where
         revolution_number_at_epoch: omm_typed_value(lookup("REV_AT_EPOCH"), "REV_AT_EPOCH")?,
         tle_checksum_valid: None,
     };
+
+    // A finite field can still overflow when scaled by 2 or 6
+    if !gp.first_derivative_of_mean_motion.is_finite()
+        || !gp.second_derivative_of_mean_motion.is_finite()
+    {
+        return Err(GpError::InvalidOmmField);
+    }
 
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
@@ -5317,9 +5323,10 @@ ISS (ZARYA)
 
     /// Check TLE field strictness
     ///
-    /// Alpha-5 catalogs need four digits, years must be digits, assumed-decimal
-    /// fields keep their column positions, sign columns take only a space, +
-    /// or -, and a space-signed exponent is accepted.
+    /// Alpha-5 catalogs need four digits, years, element set numbers and
+    /// revolution numbers must be digits, assumed-decimal fields keep their
+    /// column positions, sign columns take only a space, + or -, ndot must
+    /// stay finite once doubled, and a space-signed exponent is accepted.
     ///
     /// # Panics
     /// * If a malformed field is accepted or a valid one is rejected or misread
@@ -5359,6 +5366,22 @@ ISS (ZARYA)
         assert!(matches!(
             parse(&edit(line1, 33, "       NaN"), line2),
             Err(GpError::InvalidTleLine1)
+        ));
+
+        // A finite ndot that overflows when doubled is rejected
+        assert!(matches!(
+            parse(&edit(line1, 33, "     1e308"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+
+        // Signed element set and revolution numbers are rejected
+        assert!(matches!(
+            parse(&edit(line1, 64, " -92"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(line1, &edit(line2, 63, "-3537")),
+            Err(GpError::InvalidTleLine2)
         ));
 
         // A leading space in an assumed-decimal field is a zero
@@ -5417,7 +5440,8 @@ ISS (ZARYA)
     /// Parse KVN text with leading COMMENT lines and bracketed names
     ///
     /// # Panics
-    /// * If a leading comment breaks parsing or a name loses its brackets
+    /// * If a leading comment breaks parsing, a name loses its brackets, or
+    ///   an overflowing derivative is accepted
     #[test]
     fn test_omm_kvn_comments_and_brackets() {
         let sgp4s = from_tle_string(
@@ -5440,6 +5464,16 @@ NOAA 19 [+]
         let motion: f64 = omm_typed_value(Some("15.5 [rev/day]".to_string()), "MEAN_MOTION")
             .expect("units are stripped");
         assert_eq!(motion, 15.5);
+
+        // A finite derivative that overflows when scaled is rejected
+        for (key, value) in [("MEAN_MOTION_DOT", "1e308"), ("MEAN_MOTION_DDOT", "5e307")] {
+            let original = kvn
+                .lines()
+                .find(|l| l.starts_with(key) && l[key.len()..].starts_with([' ', '=']))
+                .expect("field is written");
+            let edited = kvn.replace(original, &format!("{key} = {value}"));
+            assert_eq!(from_omm_kvn_string(&edited), Err(GpError::InvalidOmmField));
+        }
     }
 
     /// Use type defaults when a KVN field is missing

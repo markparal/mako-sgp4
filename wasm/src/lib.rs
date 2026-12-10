@@ -73,7 +73,7 @@ pub struct Satellite {
 ///
 /// // Fit them back with no stated noise
 /// let fit = fit_gp(&times, &states, 0.0, 0.0).ok().unwrap();
-/// assert!(fit.rms_position() < 1e-3);
+/// assert!(fit.rms_position().unwrap() < 1e-3);
 /// ```
 #[wasm_bindgen]
 pub struct Fit {
@@ -541,9 +541,10 @@ impl Fit {
     /// RMS of the 3D position residuals over kept observations
     ///
     /// # Returns
-    /// * `rms` - Position RMS \[km\]
+    /// * `rms` - Position RMS \[km\], or `undefined` if no kept observation has
+    ///   a position, which can't happen with states or positions
     #[wasm_bindgen(getter, js_name = rmsPosition)]
-    pub fn rms_position(&self) -> f64 {
+    pub fn rms_position(&self) -> Option<f64> {
         self.result.rms_position
     }
 
@@ -586,7 +587,8 @@ impl Fit {
     /// Position residuals in radial, in-track and cross-track axes
     ///
     /// Observed minus computed, one per input observation, rejected ones
-    /// included.
+    /// included. An observation without a position would hold three NaNs, so
+    /// the indices always match the input.
     ///
     /// # Returns
     /// * `residuals` - `[r0, i0, c0, r1, ...]` \[km\]
@@ -595,21 +597,34 @@ impl Fit {
         self.result
             .residuals
             .iter()
-            .flat_map(|r| r.position_ric)
+            .flat_map(|r| r.position_ric.unwrap_or([f64::NAN; 3]))
             .collect()
     }
 
     /// Covariance of the fitted unknowns
     ///
     /// Row-major 7 x 7 in the order n (Kozai) \[rad/min\], a_f, a_g, chi, psi
-    /// \[\], lambda \[rad\], B* \[1/ER\]. a_f, a_g, chi and psi use the
-    /// retrograde factor of mako-sgp4's `FitResult`, +1 below 90 deg inclination.
+    /// \[\], lambda \[rad\], B* \[1/ER\]. a_f, a_g, chi, psi and lambda use
+    /// the retrograde factor given by `retrogradeFactor`.
     ///
     /// # Returns
     /// * `covariance` - 49 values
     #[wasm_bindgen(getter)]
     pub fn covariance(&self) -> Vec<f64> {
         self.result.covariance.iter().flatten().copied().collect()
+    }
+
+    /// Retrograde factor of the covariance
+    ///
+    /// Defines a_f, a_g, chi, psi and lambda in `covariance`: +1 if the
+    /// starting orbit is at or below 90 deg inclination, else -1, kept for
+    /// the whole fit, so a fit near 90 deg can end on either side.
+    ///
+    /// # Returns
+    /// * `factor` - +1 or -1
+    #[wasm_bindgen(getter, js_name = retrogradeFactor)]
+    pub fn retrograde_factor(&self) -> f64 {
+        self.result.retrograde_factor
     }
 }
 
@@ -721,10 +736,10 @@ fn run_fit(
     opts.initial_guess = initial.cloned();
     match mako_sgp4::fit_gp(&observations, &opts) {
         Ok(result) => Ok(Fit { result }),
-        Err(FitError::NotConverged(result)) => Err(JsError::new(&format!(
-            "Fit did not converge (position RMS {:.3} km)",
-            result.rms_position
-        ))),
+        Err(FitError::NotConverged(result)) => Err(JsError::new(&match result.rms_position {
+            Some(rms) => format!("Fit did not converge (position RMS {rms:.3} km)"),
+            None => "Fit did not converge".to_string(),
+        })),
         Err(e) => Err(JsError::new(&format!("Fit failed: {e}"))),
     }
 }
@@ -747,9 +762,15 @@ fn unix_ms_to_utc(unix_ms: f64) -> Option<DateTime> {
         return None;
     }
 
-    // Whole days since 1970-01-01 and the milliseconds into the day
-    let days = (unix_ms / 86_400_000.).floor();
-    let ms_of_day = unix_ms - days * 86_400_000.;
+    // Whole days since 1970-01-01 and the milliseconds into the day. A time
+    // just before midnight can round up to a whole day, which belongs to the
+    // next one
+    let mut days = (unix_ms / 86_400_000.).floor();
+    let mut ms_of_day = unix_ms - days * 86_400_000.;
+    if ms_of_day >= 86_400_000. {
+        days += 1.;
+        ms_of_day = 0.;
+    }
 
     // Civil date from days (Hinnant's civil_from_days)
     let z = days as i64 + 719_468;
@@ -762,11 +783,12 @@ fn unix_ms_to_utc(unix_ms: f64) -> Option<DateTime> {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
 
-    // Clock time; the second keeps the sub-millisecond part
-    let seconds = ms_of_day / 1000.;
-    let hour = (seconds / 3600.).floor();
-    let minute = ((seconds - hour * 3600.) / 60.).floor();
-    let second = seconds - hour * 3600. - minute * 60.;
+    // Clock time in milliseconds, where the subtractions are exact; the
+    // second keeps the sub-millisecond part
+    let hour = (ms_of_day / 3_600_000.).floor();
+    let ms_of_hour = ms_of_day - hour * 3_600_000.;
+    let minute = (ms_of_hour / 60_000.).floor();
+    let second = (ms_of_hour - minute * 60_000.) / 1000.;
     Some(DateTime {
         year: year as i32,
         month: month as i32,
@@ -957,6 +979,14 @@ MEAN_MOTION_DDOT = 0
         let dt = unix_ms_to_utc(951_782_400_000.0).unwrap();
         assert_eq!((dt.year, dt.month, dt.day), (2000, 2, 29));
         assert!(unix_ms_to_utc(f64::NAN).is_none());
+
+        // A time just before 1970 that rounds to a whole day is midnight
+        let dt = unix_ms_to_utc(-1e-10).unwrap();
+        assert_eq!(
+            (dt.year, dt.month, dt.day, dt.hour, dt.minute),
+            (1970, 1, 1, 0, 0)
+        );
+        assert_eq!(dt.second, 0.0);
     }
 
     #[test]
@@ -970,7 +1000,8 @@ MEAN_MOTION_DDOT = 0
             .flat_map(|k| sat.propagate(k as f64 * 10.0).ok().unwrap())
             .collect();
         let fit = fit_gp(&times, &states, 0.0, 0.0).ok().unwrap();
-        assert!(fit.rms_position() < 1e-3, "{}", fit.rms_position());
+        let rms = fit.rms_position().unwrap();
+        assert!(rms < 1e-3, "{rms}");
         assert!(fit.rms_velocity().is_some());
         assert!(fit.rejected().is_empty());
         assert_eq!(fit.residuals_ric().len(), 37 * 3);

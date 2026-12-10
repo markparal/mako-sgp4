@@ -1,4 +1,9 @@
-//! mako-sgp4: parse and propagate general perturbation element sets with SGP4/SDP4.
+//! mako-sgp4: parse, propagate and fit general perturbation element sets with SGP4/SDP4.
+//!
+//! TLEs and OMMs (KVN, XML, JSON and CSV) are read and written by [`gp`],
+//! propagated by [`sgp4`], and fitted to timestamped observations by
+//! [`fit_gp`], whose [module docs](fit) cover the supported observation types,
+//! arc lengths and how far to trust the result.
 //!
 //! The crate is `#![no_std]` and needs only `alloc`. The `std` feature (on by
 //! default) adds the `*_file` read and write functions, and the `csv` feature

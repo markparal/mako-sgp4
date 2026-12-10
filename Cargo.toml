@@ -6,7 +6,7 @@ rust-version = "1.85"
 authors = [
     "Mark Paral",
 ]
-description = "Theory-based SGP4 propagator for TLEs and OMMs"
+description = "Theory-based SGP4 propagator for TLEs and OMMs, with GP element set fitting"
 readme = "README.md"
 homepage = "https://github.com/markparal/mako-sgp4"
 repository = "https://github.com/markparal/mako-sgp4"

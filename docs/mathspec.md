@@ -5,7 +5,7 @@
   <img src="../assets/logo_dark.png" alt="mako-sgp4 logo" width="240">
 </p>
 
-**Abstract.** This document outlines the mathematics implemented by [mako-sgp4](https://github.com/markparal/mako-sgp4), a Rust implementation of the SGP4/SDP4 orbit propagator. It describes the general perturbation (GP) element set formats the crate ingests (TLE and OMM), the equations used to initialize the propagator, and the equations used to propagate the satellite state to a requested time. References to the source code are made throughout as this document is intended to be read alongside the code. The implementation follows the theory of Hoots et al. with the practical corrections of Vallado et al., and it is verified against the reference ephemerides of Vallado et al. and against python-sgp4 to within 1 mm in position and 1 mm/s in velocity.
+**Abstract.** This document outlines the mathematics implemented by [mako-sgp4](https://github.com/markparal/mako-sgp4), a Rust implementation of the SGP4/SDP4 orbit propagator. It describes the general perturbation (GP) element set formats the crate ingests (TLE and OMM), the equations used to initialize the propagator, the equations used to propagate the satellite state to a requested time, and the weighted least-squares fit of a GP element set to timestamped states and positions. References to the source code are made throughout as this document is intended to be read alongside the code. The implementation follows the theory of Hoots et al. with the practical corrections of Vallado et al., and it is verified against the reference ephemerides of Vallado et al. and against python-sgp4 to within 1 mm in position and 1 mm/s in velocity.
 
 ## Table of Contents
 - [1. Introduction](#1-introduction)
@@ -39,6 +39,19 @@
     - [7.10 Account for Short-Period Periodic Effects of Earth's Gravity](#710-account-for-short-period-periodic-effects-of-earths-gravity)
     - [7.11 Calculate Position and Velocity Vectors in the TEME Frame](#711-calculate-position-and-velocity-vectors-in-the-teme-frame)
 - [8. Verification](#8-verification)
+- [9. GP Element Set Fitting](#9-gp-element-set-fitting)
+    - [9.1 Unknowns](#91-unknowns)
+    - [9.2 Observations, Residuals, and Epoch](#92-observations-residuals-and-epoch)
+    - [9.3 Noise Model](#93-noise-model)
+    - [9.4 Starting Guess](#94-starting-guess)
+    - [9.5 Least-Squares Problem](#95-least-squares-problem)
+    - [9.6 Levenberg-Marquardt Step](#96-levenberg-marquardt-step)
+    - [9.7 Branch Edges](#97-branch-edges)
+    - [9.8 Eccentricity Floor](#98-eccentricity-floor)
+    - [9.9 Outlier Rejection](#99-outlier-rejection)
+    - [9.10 Covariance and Output](#910-covariance-and-output)
+    - [9.11 Verification](#911-verification)
+    - [9.12 Known Limitations](#912-known-limitations)
 - [Appendix A: World Geodetic System (WGS) Models](#appendix-a-world-geodetic-system-wgs-models)
 - [Appendix B: Constants for the Sun and Moon](#appendix-b-constants-for-the-sun-and-moon)
 - [Appendix C: Constants for Earth Resonance](#appendix-c-constants-for-earth-resonance)
@@ -224,7 +237,7 @@ Because the OMM format follows a keyword-value pattern, it exists in multiple ge
 ## 4. Notation and Conventions
 
 ### 4.1 Units
-Unless stated otherwise, the equations in Sections 6 and 7 use the internal SGP4 units below. Conversions to and from the distribution units (Table 1) and the output units (km and km/s) are noted where they occur.
+Unless stated otherwise, the equations in Sections 6 and 7 use the internal SGP4 units below. Section 9 states its units in its tables. Conversions to and from the distribution units (Table 1) and the output units (km and km/s) are noted where they occur.
 
 <div align="center">
 
@@ -279,6 +292,7 @@ Unless stated otherwise, the equations in Sections 6 and 7 use the internal SGP4
 | NORAD | North American Aerospace Defense Command (catalog number authority) |
 | OMM | Orbit mean-elements message |
 | RAAN | Right ascension of the ascending node |
+| RMS | Root mean square |
 | SDP4 | Simplified deep-space perturbations 4 (the deep-space extension of SGP4) |
 | SGP4 | Simplified general perturbations 4 |
 | SSA | Space situational awareness |
@@ -1119,7 +1133,7 @@ $$
 B = \left\lfloor \frac{y'}{400} \right\rfloor - \left\lfloor \frac{y'}{100} \right\rfloor + \left\lfloor \frac{y'}{4} \right\rfloor \qquad (7.1.2)
 $$
 
-The calendar day is stored as the Julian date of 0h UTC, $JD$, together with a day fraction $JD_{frac}$ measured from that midnight, given by Eqs. (7.1.3)–(7.1.4). Equation (7.1.3) is the modified Julian date plus $2400000.5$, so $JD$ is a half-integer. If $JD_{frac}$ falls outside $[0, 1)$, its whole part is carried into $JD$, and $JD$ remains a half-integer.
+The calendar day is stored as the Julian date of 0h UTC, $JD$, together with a day fraction $JD_{frac}$ measured from that midnight, given by Eqs. (7.1.3)–(7.1.4). Equation (7.1.3) is the modified Julian date plus $2400000.5$, so $JD$ is a half-integer.
 
 $$
 JD = 365 y' - 679004 + B + \left\lfloor 30.6001 \left(m' + 1\right) \right\rfloor + d + 2400000.5 \qquad (7.1.3)
@@ -1772,8 +1786,10 @@ The Earth short-period periodic variables are defined in Table 20 below. Subscri
 | Variable | Symbol | Units | Definition | Code |
 | --- | --- | --- | --- | --- |
 | Semi-latus Rectum | $p_L$ | Earth radii | $p_L = a \left(1 - e^2\right)$ | `pl` |
-| Eccentric Anomaly Cosine | $\cos E$ | - | Cosine of the eccentric anomaly | `cos_ecc_anomaly` |
-| Eccentric Anomaly Sine | $\sin E$ | - | Sine of the eccentric anomaly | `sin_ecc_anomaly` |
+| Squared Eccentricity | $e^2$ | - | Square of the eccentricity vector's length | `e_squared` |
+| Eccentricity Times Eccentric Anomaly Cosine | $e \cos E$ | - | $e$ times the cosine of the eccentric anomaly | `e_cos_ecc_anomaly` |
+| Eccentricity Times Eccentric Anomaly Sine | $e \sin E$ | - | $e$ times the sine of the eccentric anomaly | `e_sin_ecc_anomaly` |
+| Eccentricity Factor | $\beta$ | - | $\beta = \sqrt{1 - e^2}$ | `beta` |
 | Radius | $r$ | Earth radii | Radial distance before the short-period corrections | `r` |
 | Radial Velocity | $\dot{r}$ | Earth radii / min | Time derivative of $r$ | `r_dot` |
 | Transverse Velocity | $r \dot{f}$ | Earth radii / min | Velocity perpendicular to the radius in the orbital plane | `r_f_dot` |
@@ -1795,24 +1811,24 @@ The Earth short-period periodic variables are defined in Table 20 below. Subscri
 
 <p align="center"><strong>Table 20.</strong> Earth short-period periodic variables (Code entries are local variables in <code>sgp4_prop_delta</code>)</p>
 
-The eccentricity and semi-latus rectum are recovered from the eccentricity vector, as given by Eqs. (7.10.1)–(7.10.2). If $p_L < 0$, propagation is invalid.
+The squared eccentricity and semi-latus rectum are recovered from the eccentricity vector, as given by Eqs. (7.10.1)–(7.10.2). If $p_L < 0$, propagation is invalid.
 
 $$
-e = \sqrt{a_{xN}^2 + a_{yN}^2} \qquad (7.10.1)
+e^2 = a_{xN}^2 + a_{yN}^2 \qquad (7.10.1)
 $$
 
 $$
 p_L = a \left(1 - e^2\right) \qquad (7.10.2)
 $$
 
-The eccentric anomaly is recovered from $\psi$ (Section 7.9), as given by Eqs. (7.10.3)–(7.10.4).
+The eccentric anomaly is recovered from $\psi$ (Section 7.9) as the products $e \cos E$ and $e \sin E$, as given by Eqs. (7.10.3)–(7.10.4). Following Vallado et al. ([14]), they are never divided by $e$, so a zero eccentricity vector needs no special case.
 
 $$
-\cos E = \frac{a_{xN} \cos \psi + a_{yN} \sin \psi}{e} \qquad (7.10.3)
+e \cos E = a_{xN} \cos \psi + a_{yN} \sin \psi \qquad (7.10.3)
 $$
 
 $$
-\sin E = \frac{a_{xN} \sin \psi - a_{yN} \cos \psi}{e} \qquad (7.10.4)
+e \sin E = a_{xN} \sin \psi - a_{yN} \cos \psi \qquad (7.10.4)
 $$
 
 The radius, radial velocity, and transverse velocity are given by Eqs. (7.10.5)–(7.10.7).
@@ -1832,11 +1848,11 @@ $$
 The argument of latitude is given by Eqs. (7.10.8)–(7.10.10).
 
 $$
-\cos u = \frac{a}{r} \left[\cos \psi - a_{xN} + \frac{a_{yN} \, e \sin E}{1 + \sqrt{1 - e^2}}\right] \qquad (7.10.8)
+\cos u = \frac{a}{r} \left[\cos \psi - a_{xN} + \frac{a_{yN} \, e \sin E}{1 + \beta}\right] \qquad (7.10.8)
 $$
 
 $$
-\sin u = \frac{a}{r} \left[\sin \psi - a_{yN} - \frac{a_{xN} \, e \sin E}{1 + \sqrt{1 - e^2}}\right] \qquad (7.10.9)
+\sin u = \frac{a}{r} \left[\sin \psi - a_{yN} - \frac{a_{xN} \, e \sin E}{1 + \beta}\right] \qquad (7.10.9)
 $$
 
 $$
@@ -1872,7 +1888,7 @@ $$
 The corrected radius is given by Eq. (7.10.17). If $r_k < 1$ (the satellite is below the Earth's equatorial radius), the satellite has decayed and propagation is invalid.
 
 $$
-r_k = r \left[1 - \frac{3}{2} \frac{k_2 \sqrt{1 - e^2}}{p_L^2} \left(3 \cos^2 i - 1\right)\right] + \Delta r \qquad (7.10.17)
+r_k = r \left[1 - \frac{3}{2} \frac{k_2 \beta}{p_L^2} \left(3 \cos^2 i - 1\right)\right] + \Delta r \qquad (7.10.17)
 $$
 
 The remaining corrected values are given by Eqs. (7.10.18)–(7.10.22).
@@ -1962,6 +1978,542 @@ mako-sgp4 is verified by two reference test suites in the `test/` directory, run
 </div>
 
 <p align="center"><strong>Table 22.</strong> Verification test suites</p>
+
+## 9. GP Element Set Fitting
+Implemented in `fit_gp` (`src/fit.rs`).
+
+Given a set of observations, a GP element set can be fit with weighted least squares. Following the work of Vallado and Crawford ([20]), the states are mean elements, the model is SGP4 itself, and the problem is solved with Levenberg-Marquardt ([16], [17]). The fit proceeds in these steps:
+1. Validate the input and set the fit epoch (Section 9.2)
+2. Build a starting guess and the noise model (Sections 9.3–9.4)
+3. Solve the least-squares problem, holding SGP4's branch choices (Sections 9.5–9.7)
+4. Certify a result that stalls at SGP4's eccentricity floor (Section 9.8)
+5. Reject outliers and refit (Section 9.9)
+6. Compute the covariance, the output elements and the residuals (Section 9.10)
+
+The flow of these steps is shown in Figure 2. Steps with a dashed outline are only applied to some fits, as noted in each step.
+
+```mermaid
+flowchart LR
+    obs[/"TEME observations"/]
+
+    subgraph prep["Setup"]
+        direction TB
+        v["9.2 Validate the input and set the fit epoch"]
+        sg["9.3–9.4 Build the starting guess and noise model"]
+        ps["9.9 Set aside gross outliers<br/>(outlier rejection on only)"]
+        v --> sg --> ps
+    end
+
+    subgraph solve["Solve with branches held"]
+        direction TB
+        lm["9.5–9.6 Levenberg-Marquardt run"]
+        be["9.7 Refit across nearby branch edges<br/>(results near an edge only)"]
+        ef["9.8 Certify at the eccentricity floor<br/>(stalled with e ≤ 3 × 10⁻⁶ only)"]
+        lm --> be --> ef
+    end
+
+    rej{"9.9 Rejected set<br/>changed?"}
+    out["9.10 Covariance, output element set and residuals"]
+    res[/"GP element set, covariance and residuals"/]
+
+    obs --> prep --> solve --> rej
+    rej -- "yes: refit" --> solve
+    rej -- "no" --> out --> res
+
+    classDef conditional stroke-dasharray: 5 5
+    class ps,be,ef conditional
+```
+
+
+
+<p align="center"><strong>Figure 2.</strong> GP element set fitting flow (outlier refits stop after at most 10 passes)</p>
+
+### 9.1 Unknowns
+Implemented in `state_to_equinoctial` and `equinoctial_to_classical` (`src/fit.rs`).
+
+The fit solves for seven unknowns: six mean orbital elements in equinoctial form and $B^*$. The unknowns are defined in Table 23 below.
+
+<div align="center">
+
+| Variable | Symbol | Units | Definition | Code |
+| --- | --- | --- | --- | --- |
+| Kozai Mean Motion | $n$ | radians/min | The mean motion a GP element set stores | `n` |
+| Eccentricity Vector | $a_f$, $a_g$ | - | Eccentricity vector in the equinoctial frame | `a_f`, `a_g` |
+| Node Vector | $\chi$, $\psi$ | - | Node vector in the equinoctial frame | `chi`, `psi` |
+| Mean Longitude | $\lambda$ | radians | $M + \omega + f_r \Omega$ | `lambda` |
+| Drag Term | $B^*$ | 1/Earth radii | The GP element set's drag term | `bstar` |
+| Retrograde Factor | $f_r$ | - | $+1$ for $i \le 90^\circ$, $-1$ for $i > 90^\circ$ | `retrograde_factor` |
+
+</div>
+
+<p align="center"><strong>Table 23.</strong> Fit unknowns</p>
+
+The unknown vector and the equinoctial elements are given by Eqs. (9.1.1)–(9.1.4). $f_r$ is chosen from the starting guess's inclination and held for the whole fit.
+
+$$
+x = \begin{bmatrix} n & a_f & a_g & \chi & \psi & \lambda & B^* \end{bmatrix}^T \qquad (9.1.1)
+$$
+
+$$
+a_f = e \cos\left(\omega + f_r \Omega\right), \quad a_g = e \sin\left(\omega + f_r \Omega\right) \qquad (9.1.2)
+$$
+
+$$
+\chi = \tan^{f_r}\left(\frac{i}{2}\right) \sin \Omega, \quad \psi = \tan^{f_r}\left(\frac{i}{2}\right) \cos \Omega \qquad (9.1.3)
+$$
+
+$$
+\lambda = M + \omega + f_r \Omega \qquad (9.1.4)
+$$
+
+A TEME state is converted to osculating equinoctial elements through its angular momentum $\vec{h} = \vec{r} \times \vec{v}$ and eccentricity vector $\vec{e}$. With $\hat{w} = \vec{h} / \left\lVert \vec{h} \right\rVert$, the mean motion, node vector, equinoctial basis vectors $\hat{f}$ and $\hat{g}$, and eccentricity components are given by Eqs. (9.1.5)–(9.1.8).
+
+$$
+a = \left(\frac{2}{\left\lVert \vec{r} \right\rVert} - \frac{\left\lVert \vec{v} \right\rVert^2}{\mu_e}\right)^{-1}, \quad n = 60 \sqrt{\frac{\mu_e}{a^3}} \qquad (9.1.5)
+$$
+
+$$
+\chi = \frac{w_x}{1 + f_r w_z}, \quad \psi = \frac{-w_y}{1 + f_r w_z} \qquad (9.1.6)
+$$
+
+$$
+\hat{f} = \frac{1}{1 + \chi^2 + \psi^2} \begin{bmatrix} 1 - \chi^2 + \psi^2 \\ 2 \chi \psi \\ -2 f_r \chi \end{bmatrix}, \quad \hat{g} = \frac{1}{1 + \chi^2 + \psi^2} \begin{bmatrix} 2 f_r \chi \psi \\ f_r \left(1 + \chi^2 - \psi^2\right) \\ 2 \psi \end{bmatrix} \qquad (9.1.7)
+$$
+
+$$
+\vec{e} = \frac{\vec{v} \times \vec{h}}{\mu_e} - \frac{\vec{r}}{\left\lVert \vec{r} \right\rVert}, \quad a_f = \vec{e} \cdot \hat{f}, \quad a_g = \vec{e} \cdot \hat{g} \qquad (9.1.8)
+$$
+
+With $x_1 = \vec{r} \cdot \hat{f}$, $y_1 = \vec{r} \cdot \hat{g}$, $b = \sqrt{1 - a_f^2 - a_g^2}$, and $\beta = 1 / \left(1 + b\right)$, the eccentric longitude $F$ and mean longitude $\lambda$ are given by Eqs. (9.1.9)–(9.1.10).
+
+$$
+\cos F = a_f + \frac{\left(1 - a_f^2 \beta\right) x_1 - a_f a_g \beta y_1}{a b}, \quad \sin F = a_g + \frac{\left(1 - a_g^2 \beta\right) y_1 - a_f a_g \beta x_1}{a b} \qquad (9.1.9)
+$$
+
+$$
+F = \mathrm{atan2}\left(\sin F, \cos F\right), \quad \lambda = \left(F + a_g \cos F - a_f \sin F\right) \bmod 2\pi \qquad (9.1.10)
+$$
+
+The result is converted back to the classical elements a GP element set stores by Eqs. (9.1.11)–(9.1.14), with angles in degrees wrapped into $[0, 360)$ and $n$ in revolutions/day.
+
+$$
+e = \sqrt{a_f^2 + a_g^2}, \quad \omega + f_r \Omega = \mathrm{atan2}\left(a_g, a_f\right) \qquad (9.1.11)
+$$
+
+$$
+\Omega = \mathrm{atan2}\left(\chi, \psi\right) \qquad (9.1.12)
+$$
+
+$$
+i = \begin{cases}
+2 \arctan \sqrt{\chi^2 + \psi^2} & f_r = +1 \\
+\pi - 2 \arctan \sqrt{\chi^2 + \psi^2} & f_r = -1
+\end{cases} \qquad (9.1.13)
+$$
+
+$$
+M = \lambda - \omega - f_r \Omega \qquad (9.1.14)
+$$
+
+The only special cases are exact zeros: $e = 0$ sets $\omega = 0$, and $\chi = \psi = 0$ sets $\Omega = 0$.
+
+### 9.2 Observations, Residuals, and Epoch
+Implemented in `validate_input`, `fit_epoch`, and `whitened_residuals` (`src/fit.rs`).
+
+Each observation $j = 1, \ldots, N$ is a UTC time and a measurement, with optional measurement noise. The currently supported observation types are defined in Table 24 below, where $m_j$ is the number of measured components. Types can be mixed in one fit.
+
+<div align="center">
+
+| Observation Type | Measurement | $m_j$ | Frame | Units | Measurement Noise (Optional) | Code |
+| --- | --- | --- | --- | --- | --- | --- |
+| Full State | $\vec{r}_j$, $\vec{v}_j$ | 6 | TEME | km, km/s | Position and velocity sigmas, or a $6 \times 6$ covariance | `FitMeasurement::State` |
+| Position | $\vec{r}_j$ | 3 | TEME | km | Position sigma, or a $3 \times 3$ covariance | `FitMeasurement::Position` |
+
+</div>
+
+<p align="center"><strong>Table 24.</strong> Supported observation types</p>
+
+A set needs at least one full state or three distinct position times. The fit epoch $t_0$ is the user's epoch or the latest observation time, rounded to the nearest $10^{-8}$ day, the resolution of a TLE epoch (Section 3.1). Times from the epoch are taken from split Julian dates (Section 7.1), as given by Eq. (9.2.1).
+
+$$
+\tau_j = 1440 \left[ \left(JD_j - JD_0\right) + \left(JD_{frac,j} - JD_{frac,0}\right) \right] \qquad (9.2.1)
+$$
+
+The observed and modeled values of observation $j$ are given by Eqs. (9.2.2)–(9.2.3), where $\mathrm{SGP4}(x, \tau)$ is the state of Sections 6 and 7 for the element set $x$ at time $\tau$, and $S_j$ selects the measured components.
+
+$$
+z_j = \begin{cases}
+\begin{bmatrix} \vec{r}_j \\ \vec{v}_j \end{bmatrix}, \; S_j = I_6, \; m_j = 6 & \text{full state} \\
+\vec{r}_j, \; S_j = \begin{bmatrix} I_3 & 0_3 \end{bmatrix}, \; m_j = 3 & \text{position}
+\end{cases} \qquad (9.2.2)
+$$
+
+$$
+y_j(x) = z_j - S_j \, \mathrm{SGP4}\left(x, \tau_j\right) \qquad (9.2.3)
+$$
+
+Stacking the $y_j$ of the observations in the fit gives the residual vector $y(x)$ with $m = \sum_j m_j$ rows. Rejected observations (Section 9.9) are removed from $y$, so $N$ and $m$ count only kept observations.
+
+### 9.3 Noise Model
+Implemented in `noise_factor`, `stacked_factor`, and `normalized_residual` (`src/fit.rs`).
+
+Each residual is weighted by the sum of its measurement noise and SGP4's model error. The noise model variables are defined in Table 25 below.
+
+<div align="center">
+
+| Variable | Symbol | Units | Definition | Code |
+| --- | --- | --- | --- | --- |
+| Measurement Noise | $R_{sensor,j}$ | km², km²/s² | The observation's stated covariance, 0 without one | - |
+| Model Error | $\sigma_{model}$ | km | $1$ km, a fixed constant | `MODEL_ERROR_SIGMA` |
+| Reference Mean Motion | $n_0$ | radians/min | Median mean motion of the starting candidates, fixed for the fit | `n0` |
+| Noise Covariance | $R_j$ | km², km²/s² | Total noise of observation $j$ | - |
+| Noise Factor | $L_j$ | km, km/s | Lower-triangular factor with $R_j = L_j L_j^T$ | `NoiseFactor` |
+| Normalized Residual | $\rho_j$ | - | Whitened residual per component | `rho` |
+
+</div>
+
+<p align="center"><strong>Table 25.</strong> Noise model variables</p>
+
+The total noise of observation $j$ is given by Eqs. (9.3.1)–(9.3.2).
+
+$$
+R_j = R_{sensor,j} + \sigma_{model}^2 M_j \qquad (9.3.1)
+$$
+
+$$
+M_j = \begin{cases}
+\mathrm{diag}\left(I_3, \left(n_0 / 60\right)^2 I_3\right) & \text{full state} \\
+I_3 & \text{position}
+\end{cases} \qquad (9.3.2)
+$$
+
+$R_{sensor,j}$ is validated with each 3-vector block scaled by the root mean variance of that block: diagonal variances must be non-negative, and both off-diagonal asymmetry and the entrywise reconstruction error after dropping negative eigenvalues must stay within $10^{-12}$ in the scaled matrix. It is kept as a factor $F_j$ with $F_j F_j^T = R_{sensor,j}$. $L_j$ is then the transposed triangular factor of the QR decomposition of the stacked matrix in Eq. (9.3.3).
+
+$$
+\begin{bmatrix} F_j^T \\ \sigma_{model} M_j^{1/2} \end{bmatrix} = Q_j L_j^T \qquad (9.3.3)
+$$
+
+Each residual is whitened by $L_j^{-1}$. The normalized residual of Eq. (9.3.4) scores starting candidates (Section 9.4) and outliers (Section 9.9).
+
+$$
+\rho_j = \frac{\left\lVert L_j^{-1} y_j \right\rVert}{\sqrt{m_j}} \qquad (9.3.4)
+$$
+
+### 9.4 Starting Guess
+Implemented in `starting_guess`, `fixed_point`, `data_candidates`, `triple_velocity`, `gibbs`, and `herrick_gibbs` (`src/fit.rs`).
+
+With an initial GP set, it is propagated to the fit epoch and used alone. Without one, up to three candidate states are built from the data: the full states with the least stated noise, nearest the epoch, then velocities from triples of positions. Each candidate state is turned into mean elements by a fixed-point loop, and the candidates are scored.
+
+**Triples of positions.** For three positions $\vec{r}_1$, $\vec{r}_2$, $\vec{r}_3$ at increasing times, the velocity at the middle one comes from the Gibbs method when both separation angles $\theta_{12}$ and $\theta_{23}$ are at least $3^\circ$, and from the Herrick-Gibbs method when both are below it ([19]). The separations are $\theta_{12} = \mathrm{atan2}\left(\left\lVert \vec{r}_1 \times \vec{r}_2 \right\rVert, \vec{r}_1 \cdot \vec{r}_2\right)$, and likewise $\theta_{23}$. The Gibbs velocity is given by Eqs. (9.4.1)–(9.4.4), with $r_k = \left\lVert \vec{r}_k \right\rVert$; it exists only if $\vec{N} \cdot \vec{D} > 0$ and $\vec{D} \cdot \left(\vec{r}_1 \times \vec{r}_2\right) > 0$.
+
+$$
+\vec{N} = r_1 \left(\vec{r}_2 \times \vec{r}_3\right) + r_2 \left(\vec{r}_3 \times \vec{r}_1\right) + r_3 \left(\vec{r}_1 \times \vec{r}_2\right) \qquad (9.4.1)
+$$
+
+$$
+\vec{D} = \vec{r}_1 \times \vec{r}_2 + \vec{r}_2 \times \vec{r}_3 + \vec{r}_3 \times \vec{r}_1 \qquad (9.4.2)
+$$
+
+$$
+\vec{S} = \left(r_2 - r_3\right) \vec{r}_1 + \left(r_3 - r_1\right) \vec{r}_2 + \left(r_1 - r_2\right) \vec{r}_3 \qquad (9.4.3)
+$$
+
+$$
+\vec{v}_2 = \sqrt{\frac{\mu}{\left\lVert \vec{N} \right\rVert \left\lVert \vec{D} \right\rVert}} \left( \frac{\vec{D} \times \vec{r}_2}{r_2} + \vec{S} \right) \qquad (9.4.4)
+$$
+
+The Herrick-Gibbs velocity is given by Eq. (9.4.5), with $\Delta t_{ij} = t_i - t_j$ in seconds.
+
+$$
+\vec{v}_2 = -\Delta t_{32} \left( \frac{1}{\Delta t_{21} \Delta t_{31}} + \frac{\mu}{12 r_1^3} \right) \vec{r}_1 + \left(\Delta t_{32} - \Delta t_{21}\right) \left( \frac{1}{\Delta t_{21} \Delta t_{32}} + \frac{\mu}{12 r_2^3} \right) \vec{r}_2 + \Delta t_{21} \left( \frac{1}{\Delta t_{32} \Delta t_{31}} + \frac{\mu}{12 r_3^3} \right) \vec{r}_3 \qquad (9.4.5)
+$$
+
+A triple is used only if $\vec{r}_2$ lies within $1^\circ$ of the plane of $\vec{r}_1$ and $\vec{r}_3$, the two cross products point the same way, the total separation is below $90^\circ$, and each leg's time passes the screen of Eq. (9.4.6), where $\bar{r}$ is the mean radius of the leg's two points.
+
+$$
+\frac{1}{3} \le \frac{\Delta t}{\theta / \sqrt{\mu / \bar{r}^3}} \le 3 \qquad (9.4.6)
+$$
+
+After the velocity is found, the Kepler times of flight from $\vec{r}_1$ to $\vec{r}_2$ and from $\vec{r}_2$ to $\vec{r}_3$, on the two-body orbit through $\vec{r}_2$ with $\vec{v}_2$, must match the measured times to within 10%.
+
+**Fixed-point loop.** The fixed-point loop finds mean elements whose SGP4 state at $\tau = 0$ matches a target state. With $e_{target}$ the osculating equinoctial elements of the target state, $x_0 = e_{target}$, $B^*$ fixed, and the scaling matrix $S_B = \mathrm{diag}\left(n_{target}, 1, 1, 1, 1, 1\right)$ making the mean motion dimensionless, each iteration propagates $x_k$ to $\tau = 0$, converts the state to osculating equinoctial elements $e_k$, and steps by Eqs. (9.4.7)–(9.4.9), with $\Delta\lambda$ wrapped into $(-\pi, \pi]$ before scaling and the updated $\lambda$ wrapped into $[0, 2\pi)$.
+
+$$
+\Delta = S_B^{-1} \left(e_{target} - e_k\right) \qquad (9.4.7)
+$$
+
+$$
+J_B \, d = \Delta \qquad (9.4.8)
+$$
+
+$$
+x_{k+1} = x_k + s \, S_B \, d \qquad (9.4.9)
+$$
+
+$J_B$ is Broyden's estimate of the scaled Jacobian ([21]). It starts at the identity, and every trial SGP4 can evaluate, accepted or rejected, updates it by the rank-one secant of Eq. (9.4.10), where $\delta \tilde{x} = s \, d$ and $\delta \tilde{e} = S_B^{-1} \left(e_{trial} - e_k\right)$ (with the $\lambda$ difference wrapped into $(-\pi, \pi]$).
+
+$$
+J_B \leftarrow J_B + \frac{\left(\delta \tilde{e} - J_B \, \delta \tilde{x}\right) \delta \tilde{x}^T}{\delta \tilde{x}^T \delta \tilde{x}} \qquad (9.4.10)
+$$
+
+Each iterate is scored by the mismatch $q$ of Eq. (9.4.11), with $\mathrm{tol}_r = 10^{-8}$ km and $\mathrm{tol}_v = 10^{-11}$ km/s.
+
+$$
+q = \max\left(\frac{\left\lVert \Delta \vec{r} \right\rVert}{\mathrm{tol}_r}, \frac{\left\lVert \Delta \vec{v} \right\rVert}{\mathrm{tol}_v}\right) \qquad (9.4.11)
+$$
+
+The step scale $s$ is halved when a trial doesn't lower $q$ or SGP4 can't evaluate the iterate, and doubled up to 1 after a trial that does. When $J_B$ becomes singular ($\sigma_6 / \sigma_1 \le 10^{-10}$), or when $s < 1/64$ after $J_B$ has been updated since the last reset, $J_B$ is reset to the identity and $s$ to 1. The loop has converged when $q < 1$, and is limited to 50 trials. A state that is not at the fit epoch is first matched at its own time, then propagated to the epoch and matched again there.
+
+**Scoring.** $n_0$ (Table 25) is set to the median mean motion of the candidates. Each candidate is propagated to every observation time, and the one with the lowest median $\rho_j$ (Eq. 9.3.4) starts the fit.
+
+### 9.5 Least-Squares Problem
+Implemented in `lm_problem`, `jacobian`, `difference_steps`, and `linearize` (`src/fit.rs`).
+
+The fit minimizes the cost of Eq. (9.5.1), the weighted sum of squared residuals plus a prior on $B^*$ centered on $B^*_0$ with width $\sigma_B$ (default $10^{-2}$ Earth radii$^{-1}$). $B^*_0$ is the user's prior center, otherwise the initial GP set's $B^*$, otherwise 0.
+
+$$
+J(x) = \sum_j \left\lVert L_j^{-1} y_j(x) \right\rVert^2 + \left( \frac{B^* - B^*_0}{\sigma_B} \right)^2 \qquad (9.5.1)
+$$
+
+Each iteration linearizes the model about the current point $x_k$. Column $k$ of the Jacobian $H = \partial h / \partial x$, with $h$ the stacked $S_j \, \mathrm{SGP4}\left(x, \tau_j\right)$, is a central difference, as given by Eq. (9.5.2). Where SGP4 fails on one side, the three-point one-sided difference of Eq. (9.5.3) is used instead.
+
+$$
+H_{:,k} = \frac{h\left(x_k + h_k e_k\right) - h\left(x_k - h_k e_k\right)}{2 h_k} \qquad (9.5.2)
+$$
+
+$$
+H_{:,k} = \pm \frac{-3 h\left(x_k\right) + 4 h\left(x_k \pm h_k e_k\right) - h\left(x_k \pm 2 h_k e_k\right)}{2 h_k} \qquad (9.5.3)
+$$
+
+The steps $h_k = c \, s_k$ are recomputed at every iteration from the values in Table 26.
+
+<div align="center">
+
+| Unknown | Scale $s_k$ | Factor $c$ | Code |
+| --- | --- | --- | --- |
+| $n$ | $\min\left(\left\lvert n \right\rvert, 1 / \tau_{max}\right)$ | $6 \times 10^{-6}$ | `DIFFERENCE_STEP` |
+| $a_f$, $a_g$, $\lambda$ | 1 | $6 \times 10^{-6}$ | `DIFFERENCE_STEP` |
+| $\chi$, $\psi$ | $\min\left(\max\left(\sqrt{\chi^2 + \psi^2}, 10^{-5}\right), 1\right)$ | $10^{-4}$ | `DIFFERENCE_STEP_NODE` |
+| $B^*$ | $\max\left(\left\lvert B^* \right\rvert, 10^{-3}\right)$ | $10^{-3}$ | `DIFFERENCE_STEP_BSTAR` |
+
+</div>
+
+<p align="center"><strong>Table 26.</strong> Finite-difference steps</p>
+
+$\tau_{max} = \max_j \left\lvert \tau_j \right\rvert$.
+
+The whitened, linearized problem for the step $\delta$ is given by Eqs. (9.5.4)–(9.5.5), with $e_B$ the unit vector that selects $B^*$ and $W^{1/2} = \mathrm{blockdiag}\left(L_1^{-1}, \ldots, L_N^{-1}\right)$.
+
+$$
+A = \begin{bmatrix} W^{1/2} H \\ e_B^T / \sigma_B \end{bmatrix}, \quad b = \begin{bmatrix} W^{1/2} y\left(x_k\right) \\ \left(B^*_0 - B^*_k\right) / \sigma_B \end{bmatrix} \qquad (9.5.4)
+$$
+
+$$
+\min_\delta \left\lVert b - A \delta \right\rVert^2 \qquad (9.5.5)
+$$
+
+Each column of $A$ is scaled to unit norm, as given by Eq. (9.5.6).
+
+$$
+D = \mathrm{diag}\left(\left\lVert A_{:,1} \right\rVert, \ldots, \left\lVert A_{:,7} \right\rVert\right), \quad \tilde{A} = A D^{-1}, \quad \tilde{\delta} = D \delta \qquad (9.5.6)
+$$
+
+### 9.6 Levenberg-Marquardt Step
+Implemented in `lm_loop`, `damping_after_accept`, and `step_converged` (`src/fit.rs`), with the factorizations in `householder_qr` and `jacobi_svd` (`src/linalg.rs`).
+
+$\tilde{A}^T \tilde{A}$ is never formed. $\tilde{A}$ is reduced by Householder QR, and the $7 \times 7$ triangle by a one-sided Jacobi SVD ([22], [23]), as given by Eqs. (9.6.1)–(9.6.2).
+
+$$
+\tilde{A} = Q R, \quad R = U \Sigma V^T, \quad \sigma_1 \ge \cdots \ge \sigma_7 \qquad (9.6.1)
+$$
+
+$$
+c = U^T Q^T b, \quad \tilde{g} = \tilde{A}^T b = V \Sigma c \qquad (9.6.2)
+$$
+
+The damped step of Eq. (9.6.3) solves $\left(\tilde{A}^T \tilde{A} + \mu I\right) \tilde{\delta} = \tilde{g}$ from the SVD. $v_i$ is column $i$ of $V$.
+
+$$
+\tilde{\delta}(\mu) = \sum_{i=1}^{7} \frac{\sigma_i c_i}{\sigma_i^2 + \mu} v_i, \quad \delta = D^{-1} \tilde{\delta} \qquad (9.6.3)
+$$
+
+A trial point $x_k + \delta$ is accepted when the gain ratio of Eq. (9.6.4), the actual over the predicted reduction of $J$, is positive. The damping starts at $\mu_0$ (default $10^{-3}$) and follows Nielsen's rule ([18]), as given by Eqs. (9.6.5)–(9.6.6), with $\nu$ starting at 2. A trial point that SGP4 can't evaluate counts as a rejected step.
+
+$$
+r = \frac{J\left(x_k\right) - J\left(x_k + \delta\right)}{\tilde{\delta}^T \left(\mu \tilde{\delta} + \tilde{g}\right)} \qquad (9.6.4)
+$$
+
+$$
+r > 0: \quad \mu \leftarrow \mu \max\left(\frac{1}{3}, 1 - \left(2r - 1\right)^3\right), \quad \nu \leftarrow 2 \qquad (9.6.5)
+$$
+
+$$
+r \le 0: \quad \mu \leftarrow \mu \nu, \quad \nu \leftarrow 2 \nu \qquad (9.6.6)
+$$
+
+Before each step, the undamped Gauss-Newton step $\tilde{\delta}(0)$ is tested. The fit has converged when its squared length in units of its own covariance, $\sum_i c_i^2$, is within the threshold of Eq. (9.6.7), where $\mathrm{tol}$ is the convergence tolerance (default $10^{-3}$) and $s^2_{floor} = 10^{-18}$. The test is skipped while $\sigma_7 / \sigma_1 < \kappa_{tol} = 10^{-4}$.
+
+$$
+\sum_{i=1}^{7} c_i^2 \le \max\left( \mathrm{tol}^2 \frac{J}{\max\left(m + 1 - 7, 1\right)}, \left(m + 1\right) s^2_{floor} \right) \qquad (9.6.7)
+$$
+
+The fit stops without converging when $\mu$ exceeds its ceiling (default $10^{10}$) or after the iteration cap (default 25 Jacobian builds per run).
+
+### 9.7 Branch Edges
+Implemented in `edge_value`, `edge_solve`, `edge_step`, `edge_distance`, and `fit_sides` (`src/fit.rs`).
+
+SGP4 chooses several branches from the elements at the epoch (Section 6): deep space, the two resonances, simplified drag, the $C_3$ term, the lunisolar RAAN rate near $i = 0$ and $180^\circ$, and the half-day coefficient bands. Each Levenberg-Marquardt run holds the branches of its start: residuals and differences are evaluated with them forced, and a trial point whose own elements choose other branches is cut where the step crosses the edge. Each edge is a function $g(x)$ of the Brouwer elements at the epoch (Section 6.1) whose sign gives the side, listed in Table 27.
+
+<div align="center">
+
+| Edge | Edge Function $g$ | Live When |
+| --- | --- | --- |
+| Deep space | $T_B - 225$ min | Always |
+| Whole-day resonance | $n_B - 0.0034906585$, $0.0052359877 - n_B$ (radians/min) | Always |
+| Half-day resonance | $n_B - 8.26 \times 10^{-3}$, $9.24 \times 10^{-3} - n_B$ (radians/min) | $e_B \ge 0.5$ |
+| Half-day eccentricity | $e_B - 0.5$ | $n_B$ in the half-day window |
+| Simplified drag | $h_p - 220$ km | Not deep space |
+| $C_3$ term | $e_B - 10^{-4}$ | Not deep space, not simplified drag |
+| Lunisolar RAAN rate | $i_B - 3^\circ$, $177^\circ - i_B$ | Deep space |
+| Half-day bands | $e_B - 0.65$, $e_B - 0.70$, $e_B - 0.715$ | Half-day resonance |
+
+</div>
+
+<p align="center"><strong>Table 27.</strong> Branch edges</p>
+
+A run that reaches an edge slides along it: up to 3 edges may be active at once. With $\tilde{\nabla} g_i = D^{-1} \nabla g_i$ the gradient of active edge $i$ in the scaled unknowns, each active edge has a small target $t_i$ on the run's side $\mathrm{side}_i \in \{+1, -1\}$, given by Eq. (9.7.1), where $\varepsilon$ is machine epsilon and $g_{scale,i}$ is the magnitude of the edge's threshold ($\pi$ for the inclination edges).
+
+$$
+t_i = \mathrm{side}_i \max\left(10^{-6} \left\lVert \tilde{\nabla} g_i \right\rVert, 16 \varepsilon \left\lvert g_{scale,i} \right\rvert\right) \qquad (9.7.1)
+$$
+
+With $G = Q_G R_G$ the modified Gram-Schmidt QR factorization of the active edge gradients and $P = I - Q_G Q_G^T$, the target move $d_i$ is $t_i - g_i$ when $g_i$ lies beyond $t_i$ or closer than $\left\lvert t_i \right\rvert / 4$ to the edge on the run's side, and 0 between the two (so a move does not push uphill). The step of Eq. (9.7.2) is the minimum-norm move $\tilde{\delta}_p$ satisfying $\tilde{\nabla} g_i^T \tilde{\delta}_p = d_i$ plus a damped step within the edges, omitting singular values of $\Sigma V^T P$ at or below $10^{-12}$ of its largest.
+
+$$
+\tilde{\delta} = \tilde{\delta}_p + P w, \quad w = \arg\min_w \left\lVert \Sigma V^T P w - \left(c - \Sigma V^T \tilde{\delta}_p\right) \right\rVert^2 + \mu \left\lVert w \right\rVert^2 \qquad (9.7.2)
+$$
+
+With active edges, the denominator of Eq. (9.6.4) is the constrained predicted reduction of Eq. (9.7.3).
+
+$$
+\Delta J_{pred} = u^T \left(2 c - u\right), \quad u = \Sigma V^T \tilde{\delta} \qquad (9.7.3)
+$$
+
+A trial or cut point is kept in the hold band $\frac{1}{4}\left\lvert t_i \right\rvert \le \mathrm{side}_i g_i \le 1.5 \left\lvert t_i \right\rvert$ by up to 8 Newton moves along the active edge gradients to within $\frac{1}{2}\left\lvert t_i \right\rvert$ of $t_i$. Convergence along the edges uses Eq. (9.6.7) with $c$ replaced by its projection onto the column space of $\Sigma V^T P$ and requires every active edge to satisfy $\mathrm{side}_i g_i \le 1.5 \left\lvert t_i \right\rvert$. A trial step that crosses live edges is cut at the first crossing fraction $f = g_0 / \left(g_0 - g_1\right)$ and moved onto the targets; if $f < 0.01$ or the cut predicts no reduction, the edge is activated immediately (from beyond $1.5 \left\lvert t_i \right\rvert$, only if $\tilde{\delta}_p$ predicts a reduction).
+
+At the undamped constrained step $\tilde{\delta}^*$, the model gradient is decomposed onto the active edge gradients by Eq. (9.7.4).
+
+$$
+r = 2 \left(\Sigma V^T\right)^T \left(\Sigma V^T \tilde{\delta}^* - c\right) = Q_G R_G \lambda \qquad (9.7.4)
+$$
+
+When the Jacobian has full rank, the active edge with the most negative $\mathrm{side}_i \lambda_i \left\lVert \tilde{\nabla} g_i \right\rVert < 0$ is released (at most one per iteration), and an edge that stops being live is released immediately.
+
+After the run, the fit is repeated from a point just across each edge that the result is held against or lies within 3 standard deviations of, holding the branches there. The distance of a result from an edge is given by Eq. (9.7.5), with $s^2 = J / \max\left(m + 1 - 7, 1\right)$.
+
+$$
+d = \frac{\left\lvert g \right\rvert}{\sqrt{ s^2 \sum_j \left( \left(V^T \tilde{\nabla} g\right)_j / \sigma_j \right)^2 }} \qquad (9.7.5)
+$$
+
+The run across an edge replaces the best one when its cost is lower by more than the tie margin $J_{best} / \left(m + 1 - 7\right)$ ($s^2_{floor}$ for a single state), or, within the margin, when only it converged. During the first run, if the iterate is held on active edges at full rank and the unconstrained Gauss-Newton predicted reduction $\sum_i c_i^2$ exceeds the undamped constrained predicted reduction $\Delta J^*_{pred}$ by more than the tie margin, the run stops early with slide floor $J_{floor} = J - \Delta J^*_{pred}$ so the other side can be tried first; if the run across converges below $J_{floor}$ by more than the floor's tie margin, it stands, otherwise the first run resumes without early stopping.
+
+### 9.8 Eccentricity Floor
+Implemented in `certify_at_floor`, `floor_certificate`, `disk_search`, and `held_eccentricity_run` (`src/fit.rs`).
+
+SGP4 replaces an eccentricity below $10^{-6}$ by $10^{-6}$ at each propagation time (Section 7.5). When the chosen run hasn't converged and $\sqrt{a_f^2 + a_g^2} \le 3 \times 10^{-6}$, the result is certified directly, with its branches held, in rounds:
+1. Hold $\left(a_f, a_g\right)$ and refit the other five unknowns. The refit must pass Eq. (9.6.7) along the free unknowns, which must have full rank.
+2. Search inside the disk $\sqrt{a_f^2 + a_g^2} \le 3 \times 10^{-6}$ with a compass search in $\left(a_f, a_g\right)$, refitting the other five at each probe. The 8 directions start along the current eccentricity vector. The search moves to the lowest converged probe that lowers $J$ by more than the threshold of Eq. (9.6.7), otherwise halves its step, from $1.5 \times 10^{-6}$ down to $10^{-8}$. A search that reaches 32 moves before its step falls below $10^{-8}$ fails the certificate.
+3. Probe outside the disk, at $e = 4 \times 10^{-6}$ and $10^{-5}$ in 8 directions each, refitting the other five.
+4. If no probe's cost is below the search's result by more than the threshold of Eq. (9.6.7), and at least one probe could be evaluated, the result is certified as converged. Otherwise the fit continues from the lowest probe: a run that converges is accepted, one that stalls inside the disk starts another round, and anything else fails the certificate. At most 4 rounds are run.
+
+### 9.9 Outlier Rejection
+Implemented in `pre_screen` and `reject_outliers` (`src/fit.rs`).
+
+After the fit converges, observations far from it are rejected and the rest refit. Observation $j$ is flagged when Eq. (9.9.1) holds, where $c$ is the outlier cutoff (default 10) and the median is over all input observations.
+
+$$
+\rho_j > c \max\left(\mathrm{median}\left(\rho\right), 1\right) \qquad (9.9.1)
+$$
+
+A flagged observation is rejected only if its residual is above roundoff, $\left\lVert \Delta \vec{r}_j \right\rVert > 1$ mm or, with a velocity, $\left\lVert \Delta \vec{v}_j \right\rVert > 1$ µm/s. At most a fraction of the input observations (default 25%) is rejected, and the kept set must still hold a full state or three distinct position times. Each pass recomputes $\rho_j$ for every observation, rejected ones included, and the passes stop when the rejected set is unchanged. If it still changes after 10 refits, the pass with the lowest median $\rho_j$ is kept. Before the first fit, observations whose $\rho_j$ for the starting guess exceeds Eq. (9.9.1) with $c$ replaced by $\max\left(100, c\right)$ are set aside.
+
+### 9.10 Covariance and Output
+Implemented in `finish`, `fit_covariance`, `output_element_set`, `advanced_rev_number`, and `fit_residual` (`src/fit.rs`).
+
+At the solution $\hat{x}$, a fresh undamped Jacobian is built and factored. The fit is underdetermined if $\sigma_7 / \sigma_1 < \kappa_{tol}$. The variance factor of Eq. (9.10.1) counts the kept observations and the $B^*$ prior row (so $m + 1$ rows in total, excluding rejected observations) and is undefined for a single full state, the only set with $m + 1 = 7$.
+
+$$
+\hat{\sigma}_0^2 = \frac{J\left(\hat{x}\right)}{m + 1 - 7} \qquad (9.10.1)
+$$
+
+The returned covariance of Eq. (9.10.2) scales the data's information by $\hat{s}^2 = \max\left(\hat{\sigma}_0^2, s^2_{floor}\right)$ and leaves the prior's as given. For a single state, $\hat{s}^2 = 1$. It is computed from a second QR and SVD of $A$ with its data rows divided by $\hat{s}$.
+
+$$
+C = \left( \frac{H^T W H}{\hat{s}^2} + \frac{e_B e_B^T}{\sigma_B^2} \right)^{-1} \qquad (9.10.2)
+$$
+
+The output element set is given by Eqs. (9.1.11)–(9.1.14). The revolution number at the fit epoch is carried from an initial GP set by counting ascending-node passages, as given by Eq. (9.10.3), with $\Delta t$ the time from the initial set's epoch to the fit epoch, $u = \omega + M$ wrapped into $[0, 2\pi)$ for each set, and $\bar{n}$ the mean of the two mean motions.
+
+$$
+\mathrm{rev}_1 = \mathrm{rev}_0 + \mathrm{round}\left( \frac{\bar{n} \Delta t - \left(u_1 - u_0\right)}{2\pi} \right) \qquad (9.10.3)
+$$
+
+SGP4 is re-initialized from the output element set, and every residual and RMS is computed from it. Residuals are observed minus computed. Their radial, in-track, and cross-track components use the axes of Eq. (9.10.4), from the fitted state at each observation time. The RIC velocity residual is the TEME velocity residual rotated into these axes, not the time derivative of the RIC position residual.
+
+$$
+\hat{R} = \frac{\vec{r}}{\left\lVert \vec{r} \right\rVert}, \quad \hat{C} = \frac{\vec{r} \times \vec{v}}{\left\lVert \vec{r} \times \vec{v} \right\rVert}, \quad \hat{I} = \hat{C} \times \hat{R} \qquad (9.10.4)
+$$
+
+The reported position and velocity RMS values of Eq. (9.10.5) are unweighted 3D norms over the $N_r$ kept observations with a position and the $N_v$ kept observations with a velocity, excluding rejected observations and the $B^*$ prior row.
+
+$$
+\mathrm{RMS}_r = \sqrt{\frac{1}{N_r} \sum_j \left\lVert \Delta \vec{r}_j \right\rVert^2}, \quad \mathrm{RMS}_v = \sqrt{\frac{1}{N_v} \sum_j \left\lVert \Delta \vec{v}_j \right\rVert^2} \qquad (9.10.5)
+$$
+
+### 9.11 Verification
+The fit is verified by the unit tests in `src/fit.rs`, run by `cargo test`, and summarized in Table 28.
+
+<div align="center">
+
+| Suite | Source | Coverage |
+| --- | --- | --- |
+| Orekit cross-checks | TLEs from Orekit's TLE generation tests | Single states at the TLE epoch, LEO to GEO, with the elements recovered to $10^{-9}$ relative |
+| Synthetic fits | States and positions from known TLEs, with and without noise | Noise-free recovery, Monte Carlo covariance consistency, branch edges, the eccentricity floor, outliers, and edge cases |
+| `test/fit_real/` | Three days of precise ephemerides of Sentinel-1A, GPS, and QZSS | Real orbits over 1 to 3 days: convergence, RMS, variance factor, position-only fits, and next-day prediction |
+
+</div>
+
+<p align="center"><strong>Table 28.</strong> Fit verification</p>
+
+### 9.12 Known Limitations
+The measured values below are from tests of the fit on the orbits named.
+
+**Observations**
+- **Single state far from the epoch.** One state determines approximately $\lambda + n \tau_j$, so $n$ and $\lambda$ become more correlated as $\left\lvert \tau_j \right\rvert$ grows, and drag adds $B^*$ to the correlation. With the default prior, an ISS state 3 days from the epoch is underdetermined.
+- **Sparse positions.** Without a full state or an initial GP set, the starting guess needs three positions that form a valid triple (Section 9.4). One or two positions per night do not give one.
+- **Maneuvers.** One GP element set cannot represent the orbit before and after a maneuver. A fit across one is a compromise with a large RMS, and outlier rejection does not detect it.
+- **Leap seconds.** Leap seconds are not modeled. An arc that spans one has a 1 s time error after it.
+
+**Noise Model and Covariance**
+- **Fixed model error.** $\sigma_{model} = 1$ km for every orbit and arc length. It sets the balance against the $B^*$ prior, the covariance of a single state, and the weight of observations whose measurement noise is comparable to it.
+- **Isotropic model error.** $M_j$ is equal in every direction, while SGP4's error is mostly in-track. An observation that is accurate in one direction is weighted there as if its error were at least $\sigma_{model}$.
+- **Unstated measurement noise.** An observation without measurement noise is weighted by the model error alone, so one with much larger errors is overweighted.
+- **Optimistic covariance.** Eq. (9.10.2) assumes independent errors, while SGP4's model error is correlated in time. On real orbits sampled every 10 minutes, the position error inside the arc was about 11 times the formal standard deviation over 1 day and 25 times over 5 days. The ratio grows with sampling density. The covariance does not describe prediction beyond the arc.
+- **$B^*$ variance from noise-free GEO data.** Over a day or less at GEO, the effect of $B^*$ is below SGP4's roundoff. With noise-free data, $s^2_{floor}$ can turn that roundoff into information, and the $B^*$ standard deviation is unreliable.
+
+**Solution**
+- **Lyddane modification.** The Lyddane modification (Section 7.7) is not a held branch. For deep-space satellites, SGP4 chooses it at each propagation time from the perturbed inclination, so for a mean inclination close to $0.2$ rad ($11.46^\circ$) some observations use it and others do not. This window was $0.02^\circ$ to $0.03^\circ$ wide over 10 days, and an observation that changed form moved by 14 m to 17 km. A fit inside the window may not converge, or may converge with a larger RMS.
+- **Two edges at once.** The fit crosses one branch edge at a time (Section 9.7), so a solution that lies across two edges together is not found.
+- **$C_3$ edge from a near-circular orbit.** Below $e \approx 6 \times 10^{-6}$, the finite-difference step is larger than $e$ and the gradient of the $e_B = 10^{-4}$ edge is underestimated. Eq. (9.7.5) then overstates the distance to the edge, and the fit across it may not be tried.
+- **Eccentricity floor.** A certified eccentricity below $10^{-6}$ (Section 9.8) is resolved only to SGP4's floor. No probe around it improves on it, but it may not be the global optimum inside the disk. With noise of 10 m or more, every certified fit matched a fit at the true eccentricity within the margin of Section 9.7.
+- **Wrong revolution count.** A starting mean motion in error by more than about half a revolution over the arc can converge to the wrong number of revolutions. For a 3-day LEO arc, this is a velocity error of about 30 m/s.
+
+**Outlier Rejection**
+- **Small outliers.** Observations below the cutoff of Eq. (9.9.1) are kept at full weight. With the default cutoff, no measurement noise, and a median $\rho_j$ of 1 or less, the cutoff is a position error of $10 \sqrt{6} \approx 24$ km for a full state with no velocity error and $10 \sqrt{3} \approx 17$ km for a position.
+- **Consistent outliers.** $\rho_j$ is measured from a least-squares fit, so a block of observations with the same error can pull the fit toward itself and stay below the cutoff. With 145 full states and a 100 km offset in the same direction on consecutive states, blocks of 5 and 10 were rejected, and a block of 20 was kept in full.
+
+**Verification**
+- **Orbits without real data.** The real-data tests do not include a geostationary orbit or a half-day resonant orbit. Both are tested only with observations generated by SGP4.
 
 ## Appendix A: World Geodetic System (WGS) Models
 
@@ -2082,6 +2634,7 @@ Thank you!
 | --- | --- | --- | --- |
 | 1 | 2026-10-06 | 0.2.0 | Initial release: GP element set formats, notation, initialization, propagation, verification |
 | 2 | 2026-10-06 | 0.3.0 | Added Earth's flattening to the WGS-72 and WGS-84 constants (Tables A1 and A2) |
+| 3 | 2026-12-08 | 0.4.0 | Added GP element set fitting (Section 9); Section 7.10 keeps $e \cos E$ and $e \sin E$ as products, following Vallado et al.; Gregorian cutoff corrected to October 15th, 1582 (Section 7.1) |
 
 </div>
 
@@ -2101,3 +2654,11 @@ Thank you!
 - [13] [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 - [14] [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al.](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 - [15] [Satellite Orbits: Models, Methods and Applications by Montenbruck et al.](https://doi.org/10.1007/978-3-642-58351-3)
+- [16] [A Method for the Solution of Certain Non-Linear Problems in Least Squares by Levenberg](https://doi.org/10.1090/qam/10666)
+- [17] [An Algorithm for Least-Squares Estimation of Nonlinear Parameters by Marquardt](https://doi.org/10.1137/0111030)
+- [18] [Damping Parameter in Marquardt's Method by Nielsen](https://www2.imm.dtu.dk/pubdb/pubs/648-full.html)
+- [19] [Fundamentals of Astrodynamics and Applications by Vallado et al.](https://celestrak.org/software/vallado-sw.php)
+- [20] [SGP4 Orbit Determination by Vallado and Crawford](https://celestrak.org/publications/AIAA/2008-6770/)
+- [21] [A Class of Methods for Solving Nonlinear Simultaneous Equations by Broyden](https://doi.org/10.1090/S0025-5718-1965-0198670-6)
+- [22] Matrix Computations by Golub and Van Loan
+- [23] [Jacobi's Method is More Accurate than QR by Demmel and Veselic](https://doi.org/10.1137/0613074)
