@@ -1950,7 +1950,10 @@ fn checked_variance(sigma: f64) -> Option<f64> {
 /// # Panics
 /// * If N is not a multiple of 3
 fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {
-    assert!(N % 3 == 0, "covariance size must be a multiple of 3");
+    assert!(
+        N.is_multiple_of(3),
+        "covariance size must be a multiple of 3"
+    );
     if cov.iter().flatten().any(|x| !x.is_finite()) {
         return None;
     }
@@ -4429,20 +4432,20 @@ fn lm_loop(
                                         // try the same damping along it
                                         run.active = proposed;
                                         rows = new_rows;
-                                        if too_close(&rows, &run.active) {
-                                            if let Some((x, restored)) = restore_offsets(
+                                        if too_close(&rows, &run.active)
+                                            && let Some((x, restored)) = restore_offsets(
                                                 problem,
                                                 kept,
                                                 &run.x,
                                                 &rows,
                                                 &run.active,
                                                 &lin.scale,
-                                            ) {
-                                                run.x = x;
-                                                run.cost = sum_of_squares(&restored);
-                                                b = restored;
-                                                continue 'iterations;
-                                            }
+                                            )
+                                        {
+                                            run.x = x;
+                                            run.cost = sum_of_squares(&restored);
+                                            b = restored;
+                                            continue 'iterations;
                                         }
                                         if full_rank(&lin)
                                             && tangent_converged(
