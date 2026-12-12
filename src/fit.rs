@@ -1375,6 +1375,17 @@ const RANK_TOLERANCE: f64 = 1e-4;
 /// single state.
 const CONVERGENCE_FLOOR: f64 = 1e-18;
 
+/// Roundoff of one whitened residual, s_eval
+///
+/// About 10 nm / sigma_model: double precision's relative roundoff, 2.2e-16,
+/// times positions up to about 45,000 km, with margin. By Cauchy-Schwarz it
+/// bounds the roundoff in the cost J at 2 * s_eval * sqrt(rows * J), which
+/// is a term of the step test ([`step_threshold`]): the Gauss-Newton step
+/// predicts a reduction of sum c_i^2, and one below that roundoff can't be
+/// told from it, so no step is accepted. Fits that stall this way have
+/// residuals of a meter or less, and sum c_i^2 within 3e-12 * sqrt(rows * J).
+const RESIDUAL_ROUNDOFF: f64 = 1e-11;
+
 /// Every edge of the branches SGP4 chooses from the elements
 const EDGES: [Edge; 13] = [
     Edge::DeepSpace,
@@ -4113,12 +4124,15 @@ fn step_converged(lin: &Linearization, cost: f64, rows: usize, tolerance: f64) -
 
 /// Largest squared step length that passes the step test
 ///
-/// max(tolerance^2 * J/max(rows - p, 1), rows * s^2_floor), where rows counts
-/// the data rows and the prior row. J/max(rows - p, 1) estimates the
-/// variance factor, so the first term measures the step against the scaled
-/// covariance. The floor is per row, because the roundoff a noise-free fit
-/// stops at is smooth in time and the step it leaves grows with the rows
-/// ([`CONVERGENCE_FLOOR`]).
+/// max(tolerance^2 * J/max(rows - p, 1), rows * s^2_floor,
+/// 2 * s_eval * sqrt(rows * J)), where rows counts the data rows and the
+/// prior row. J/max(rows - p, 1) estimates the variance factor, so the first
+/// term measures the step against the scaled covariance. The floor is per
+/// row, because the roundoff a noise-free fit stops at is smooth in time and
+/// the step it leaves grows with the rows ([`CONVERGENCE_FLOOR`]). The last
+/// term is the roundoff in J ([`RESIDUAL_ROUNDOFF`]). It decides once the
+/// RMS whitened residual is below 2e-5 * rows, 17 m for a day of states
+/// every 10 minutes.
 ///
 /// # Arguments
 /// * `cost` - The cost J at the iterate
@@ -4129,7 +4143,10 @@ fn step_converged(lin: &Linearization, cost: f64, rows: usize, tolerance: f64) -
 /// * `threshold` - The bound on the squared step length
 fn step_threshold(cost: f64, rows: usize, tolerance: f64) -> f64 {
     let dof = rows.saturating_sub(UNKNOWNS).max(1) as f64;
-    (tolerance * tolerance * cost / dof).max(rows as f64 * CONVERGENCE_FLOOR)
+    let roundoff = 2.0 * RESIDUAL_ROUNDOFF * sqrt(rows as f64 * cost);
+    (tolerance * tolerance * cost / dof)
+        .max(rows as f64 * CONVERGENCE_FLOOR)
+        .max(roundoff)
 }
 
 /// Damping after an accepted step, by Nielsen's rule
@@ -9862,9 +9879,126 @@ mod tests {
         // On a noise-free cost the floor decides, per row
         b[0] = 2e-9;
         b[UNKNOWNS] = 0.0;
-        let lin = linearize(&mut a, &b);
+        let lin = linearize(&mut a.clone(), &b);
         assert!(step_converged(&lin, 4e-18, b.len(), 1e-3));
         assert!(!step_converged(&lin, 4e-18, 3, 1e-3));
+
+        // With a tight tolerance the roundoff in J decides, 2e-11*sqrt(rows*J):
+        // sum c^2 = 2.5e-11 passes at J = 1 (6.3e-11) and fails at J = 0.1 (2e-11)
+        b[0] = 5e-6;
+        let lin = linearize(&mut a, &b);
+        assert!(step_converged(&lin, 1.0, b.len(), 1e-6));
+        assert!(!step_converged(&lin, 0.1, b.len(), 1e-6));
+    }
+
+    /// Fits to residuals of a meter or less stop by the step test
+    ///
+    /// Noise-free states every 10 minutes, fit at the last one, of orbits
+    /// whose fits stalled with steps a few times the relative bound but
+    /// below the roundoff in J, and stopped at the damping limit before
+    /// [`RESIDUAL_ROUNDOFF`]. Moving the epoch leaves residuals of 0.2 to 2 m.
+    ///
+    /// # Panics
+    /// * If a fit doesn't converge
+    #[test]
+    fn test_fit_roundoff_stall() {
+        // Mean motion, eccentricity, inclination, RAAN, argument of perigee,
+        // mean anomaly, B* and days of states
+        let cases = [
+            (
+                "MEO",
+                [
+                    2.05307733796487,
+                    0.012326821882994976,
+                    60.00832077027318,
+                    300.66322123182414,
+                    22.89126110420318,
+                    42.722684454115566,
+                    0.0,
+                ],
+                2,
+            ),
+            (
+                "GPS",
+                [
+                    2.0011568046811705,
+                    0.008149325120498518,
+                    55.86155783285754,
+                    285.98640277253537,
+                    186.61021190036166,
+                    0.5129757895719811,
+                    0.0,
+                ],
+                1,
+            ),
+            (
+                "MID",
+                [
+                    6.342320864560907,
+                    0.07840164759472573,
+                    119.67585311550783,
+                    139.51035616303346,
+                    69.86022310325718,
+                    331.0311315259411,
+                    0.0,
+                ],
+                1,
+            ),
+            (
+                "LEO",
+                [
+                    15.501838758880737,
+                    0.001462414696152613,
+                    15.48890808801806,
+                    262.7885521533106,
+                    165.57213175848304,
+                    161.70209225302003,
+                    1e-4,
+                ],
+                2,
+            ),
+        ];
+        let (line1, line2) = OREKIT_TLES[2];
+        let base = crate::gp::from_tle_lines(line1, line2, None)
+            .expect("valid TLE")
+            .gp;
+        for (name, [n, e, i, raan, argp, ma, bstar], days) in cases {
+            let gp = GenPerturbElementSet {
+                mean_motion: n,
+                eccentricity: e,
+                inclination: i,
+                right_ascension_of_ascending_node: raan,
+                argument_of_perigee: argp,
+                mean_anomaly: ma,
+                bstar,
+                ..base.clone()
+            };
+            let t = init_sgp4(&gp, None).expect("valid elements");
+            let obs: Vec<FitObservation> = (0..days * 144)
+                .map(|k| {
+                    // The epoch plus 10*k minutes, within its month
+                    let mut datetime = gp.epoch_datetime;
+                    let minutes = datetime.hour * 60 + datetime.minute + 10 * k;
+                    datetime.day += minutes / 1440;
+                    datetime.hour = minutes % 1440 / 60;
+                    datetime.minute = minutes % 60;
+                    let state = sgp4_prop_datetime(&t, &datetime).expect("propagates");
+                    new_fit_observation(
+                        datetime,
+                        FitMeasurement::State {
+                            frame: CoordinateFrame::TEME,
+                            position: state.position,
+                            velocity: state.velocity,
+                            noise: None,
+                        },
+                    )
+                })
+                .collect();
+            let result = fit_gp(&obs, &FitOptions::default())
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+            let rms = result.rms_position.expect("states have positions");
+            assert!(rms < 3e-3, "{name}: {rms} km");
+        }
     }
 
     /// Noise-free LEO fits over days stop by the step test

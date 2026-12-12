@@ -23,7 +23,7 @@ The GP fit is tested on synthetic data and on three days of real precise ephemer
 
 ## Documentation
 
-The full API is on [docs.rs](https://docs.rs/mako-sgp4). The crate requires Rust 1.85 or newer (`edition = "2024"`). The [math specification](docs/mathspec.md) documents every equation the crate implements, with references to the source code, and the [style guide](docs/styleguide.md) covers contribution conventions.
+The full API is on [docs.rs](https://docs.rs/mako-sgp4). The crate requires Rust 1.88 or newer (`edition = "2024"`). The [math specification](docs/mathspec.md) documents every equation the crate implements, with references to the source code, and the [style guide](docs/styleguide.md) covers contribution conventions.
 
 ```bash
 # Unit tests, doctests, and default features (XML / JSON / CSV)

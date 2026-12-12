@@ -2351,10 +2351,10 @@ $$
 r \le 0: \quad \mu \leftarrow \mu \nu, \quad \nu \leftarrow 2 \nu \qquad (9.6.6)
 $$
 
-Before each step, the undamped Gauss-Newton step $\tilde{\delta}(0)$ is tested. The fit has converged when its squared length in units of its own covariance, $\sum_i c_i^2$, is within the threshold of Eq. (9.6.7), where $\mathrm{tol}$ is the convergence tolerance (default $10^{-3}$) and $s^2_{floor} = 10^{-18}$. The test is skipped while $\sigma_7 / \sigma_1 < \kappa_{tol} = 10^{-4}$.
+Before each step, the undamped Gauss-Newton step $\tilde{\delta}(0)$ is tested. The fit has converged when its squared length in units of its own covariance, $\sum_i c_i^2$, is within the threshold of Eq. (9.6.7), where $\mathrm{tol}$ is the convergence tolerance (default $10^{-3}$), $s^2_{floor} = 10^{-18}$, and $s_{eval} = 10^{-11}$ bounds the roundoff of one whitened residual. The last term bounds the roundoff in $J$, below which the predicted reduction $\sum_i c_i^2$ can't be told from it. The test is skipped while $\sigma_7 / \sigma_1 < \kappa_{tol} = 10^{-4}$.
 
 $$
-\sum_{i=1}^{7} c_i^2 \le \max\left( \mathrm{tol}^2 \frac{J}{\max\left(m + 1 - 7, 1\right)}, \left(m + 1\right) s^2_{floor} \right) \qquad (9.6.7)
+\sum_{i=1}^{7} c_i^2 \le \max\left( \mathrm{tol}^2 \frac{J}{\max\left(m + 1 - 7, 1\right)}, \left(m + 1\right) s^2_{floor}, 2 s_{eval} \sqrt{\left(m + 1\right) J} \right) \qquad (9.6.7)
 $$
 
 The fit stops without converging when $\mu$ exceeds its ceiling (default $10^{10}$) or after the iteration cap (default 25 Jacobian builds per run).
