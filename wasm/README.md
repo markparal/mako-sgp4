@@ -24,7 +24,7 @@ const track = sat.trackGeodetic(0, 1440, 1);   // [lat, lon, alt, ...] for one d
 
 // Fit a GP element set to TEME states [x, y, z, vx, vy, vz, ...] at Unix times [ms]
 const fit = fitGp(times, states, 0.01, 1e-5);  // 10 m and 1 cm/s noise [km, km/s]
-console.log(fit.rmsPosition, fit.satellite().toTle());
+console.log(fit.rmsPositionKm, fit.satellite().toTle());
 
 // Positions [x, y, z, ...] usually need a starting element set
 const refit = sat.refit(times, positions, 0.01, 0);

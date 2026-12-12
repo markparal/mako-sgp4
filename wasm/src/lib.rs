@@ -73,7 +73,7 @@ pub struct Satellite {
 ///
 /// // Fit them back with no stated noise
 /// let fit = fit_gp(&times, &states, 0.0, 0.0).ok().unwrap();
-/// assert!(fit.rms_position().unwrap() < 1e-3);
+/// assert!(fit.rms_position_km().unwrap() < 1e-3);
 /// ```
 #[wasm_bindgen]
 pub struct Fit {
@@ -304,10 +304,10 @@ impl Satellite {
     /// Orbital inclination
     ///
     /// # Returns
-    /// * `inclination` - Inclination \[deg\]
-    #[wasm_bindgen(getter)]
-    pub fn inclination(&self) -> f64 {
-        self.sgp4.gp.inclination
+    /// * `inclination_deg` - Inclination \[deg\]
+    #[wasm_bindgen(getter, js_name = inclinationDeg)]
+    pub fn inclination_deg(&self) -> f64 {
+        self.sgp4.gp.inclination_deg
     }
 
     /// Orbital eccentricity
@@ -325,7 +325,7 @@ impl Satellite {
     /// * `period` - Period \[min\]
     #[wasm_bindgen(getter, js_name = periodMinutes)]
     pub fn period_minutes(&self) -> f64 {
-        1440. / self.sgp4.gp.mean_motion
+        1440. / self.sgp4.gp.mean_motion_rev_per_day
     }
 
     /// Deep space flag
@@ -422,7 +422,7 @@ impl Satellite {
     pub fn propagate(&self, t: f64) -> Result<Vec<f64>, JsError> {
         let sv = sgp4_prop_delta(&self.sgp4, t)
             .map_err(|e| JsError::new(&format!("Propagation failed: {e}")))?;
-        Ok([sv.position, sv.velocity].concat())
+        Ok([sv.position_km, sv.velocity_km_per_s].concat())
     }
 
     /// Propagate a TEME position track
@@ -457,7 +457,7 @@ impl Satellite {
         let mut track = Vec::new();
         for t in sample_times(start, end, step) {
             match sgp4_prop_delta(&self.sgp4, t) {
-                Ok(sv) => track.extend_from_slice(&sv.position),
+                Ok(sv) => track.extend_from_slice(&sv.position_km),
                 Err(_) => break,
             }
         }
@@ -499,7 +499,7 @@ impl Satellite {
         for t in sample_times(start, end, step) {
             match sgp4_prop_delta(&self.sgp4, t) {
                 Ok(sv) => {
-                    let (lat, lon, alt) = teme2geodetic(&sv.position, self.gmst(t));
+                    let (lat, lon, alt) = teme2geodetic(&sv.position_km, self.gmst(t));
                     track.extend_from_slice(&[lat, lon, alt]);
                 }
                 Err(_) => break,
@@ -543,18 +543,18 @@ impl Fit {
     /// # Returns
     /// * `rms` - Position RMS \[km\], or `undefined` if no kept observation has
     ///   a position, which can't happen with states or positions
-    #[wasm_bindgen(getter, js_name = rmsPosition)]
-    pub fn rms_position(&self) -> Option<f64> {
-        self.result.rms_position
+    #[wasm_bindgen(getter, js_name = rmsPositionKm)]
+    pub fn rms_position_km(&self) -> Option<f64> {
+        self.result.rms_position_km
     }
 
     /// RMS of the 3D velocity residuals over kept observations
     ///
     /// # Returns
     /// * `rms` - Velocity RMS \[km/s\], or `undefined` for a position-only fit
-    #[wasm_bindgen(getter, js_name = rmsVelocity)]
-    pub fn rms_velocity(&self) -> Option<f64> {
-        self.result.rms_velocity
+    #[wasm_bindgen(getter, js_name = rmsVelocityKmPerS)]
+    pub fn rms_velocity_km_per_s(&self) -> Option<f64> {
+        self.result.rms_velocity_km_per_s
     }
 
     /// Variance factor of the fit
@@ -597,7 +597,7 @@ impl Fit {
         self.result
             .residuals
             .iter()
-            .flat_map(|r| r.position_ric.unwrap_or([f64::NAN; 3]))
+            .flat_map(|r| r.position_ric_km.unwrap_or([f64::NAN; 3]))
             .collect()
     }
 
@@ -714,17 +714,17 @@ fn run_fit(
         let measurement = if width == 6 {
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: [v[0], v[1], v[2]],
-                velocity: [v[3], v[4], v[5]],
+                position_km: [v[0], v[1], v[2]],
+                velocity_km_per_s: [v[3], v[4], v[5]],
                 noise: Some(FitStateNoise::Sigmas {
-                    position: position_sigma,
-                    velocity: velocity_sigma,
+                    position_km: position_sigma,
+                    velocity_km_per_s: velocity_sigma,
                 }),
             }
         } else {
             FitMeasurement::Position {
                 frame: CoordinateFrame::TEME,
-                position: [v[0], v[1], v[2]],
+                position_km: [v[0], v[1], v[2]],
                 noise: Some(FitPositionNoise::Sigma(position_sigma)),
             }
         };
@@ -736,7 +736,7 @@ fn run_fit(
     opts.initial_guess = initial.cloned();
     match mako_sgp4::fit_gp(&observations, &opts) {
         Ok(result) => Ok(Fit { result }),
-        Err(FitError::NotConverged(result)) => Err(JsError::new(&match result.rms_position {
+        Err(FitError::NotConverged(result)) => Err(JsError::new(&match result.rms_position_km {
             Some(rms) => format!("Fit did not converge (position RMS {rms:.3} km)"),
             None => "Fit did not converge".to_string(),
         })),
@@ -1000,9 +1000,9 @@ MEAN_MOTION_DDOT = 0
             .flat_map(|k| sat.propagate(k as f64 * 10.0).ok().unwrap())
             .collect();
         let fit = fit_gp(&times, &states, 0.0, 0.0).ok().unwrap();
-        let rms = fit.rms_position().unwrap();
+        let rms = fit.rms_position_km().unwrap();
         assert!(rms < 1e-3, "{rms}");
-        assert!(fit.rms_velocity().is_some());
+        assert!(fit.rms_velocity_km_per_s().is_some());
         assert!(fit.rejected().is_empty());
         assert_eq!(fit.residuals_ric().len(), 37 * 3);
         assert_eq!(fit.covariance().len(), 49);
@@ -1017,7 +1017,7 @@ MEAN_MOTION_DDOT = 0
         // Positions alone, starting from the TLE, keep its name and catalog
         let positions: Vec<f64> = states.chunks(6).flat_map(|s| [s[0], s[1], s[2]]).collect();
         let fit = sat.refit(&times, &positions, 0.01, 0.0).ok().unwrap();
-        assert!(fit.rms_velocity().is_none());
+        assert!(fit.rms_velocity_km_per_s().is_none());
         assert_eq!(fit.satellite().name(), "ISS (ZARYA)");
         assert_eq!(fit.satellite().norad_id(), 25544);
         assert!(

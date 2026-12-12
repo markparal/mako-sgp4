@@ -73,8 +73,8 @@ pub struct Wgs {
 ///
 /// // Define a TEME state (position in km, velocity in km/s)
 /// let state = StateVector {
-///     position: [1.0, 0.0, 0.0],
-///     velocity: [0.0, 7.5, 0.0],
+///     position_km: [1.0, 0.0, 0.0],
+///     velocity_km_per_s: [0.0, 7.5, 0.0],
 ///     coordinate_frame: CoordinateFrame::TEME,
 /// };
 ///
@@ -84,10 +84,10 @@ pub struct Wgs {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct StateVector {
     /// Position \[x, y, z\] \[km\]
-    pub position: [f64; 3],
+    pub position_km: [f64; 3],
 
     /// Velocity \[x, y, z\] \[km/s\]
-    pub velocity: [f64; 3],
+    pub velocity_km_per_s: [f64; 3],
 
     /// Coordinate frame of the state vector
     pub coordinate_frame: CoordinateFrame,

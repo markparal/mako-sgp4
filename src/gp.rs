@@ -60,7 +60,7 @@ use crate::time::{
 ///
 /// assert_eq!(sgp4.gp.satellite_catalog_number, 25544);
 /// assert_eq!(sgp4.gp.common_name, "ISS (ZARYA)");
-/// assert!((sgp4.gp.inclination - 51.6416).abs() < 1e-4);
+/// assert!((sgp4.gp.inclination_deg - 51.6416).abs() < 1e-4);
 /// ```
 ///
 /// # References
@@ -83,10 +83,10 @@ pub struct GenPerturbElementSet {
     pub epoch_datetime: DateTime,
 
     /// First time derivative of mean motion \[revs/day^2\]
-    pub first_derivative_of_mean_motion: f64,
+    pub first_derivative_of_mean_motion_rev_per_day2: f64,
 
     /// Second time derivative of mean motion \[revs/day^3\]
-    pub second_derivative_of_mean_motion: f64,
+    pub second_derivative_of_mean_motion_rev_per_day3: f64,
 
     /// B* drag term \[1/Earth radii\]
     pub bstar: f64,
@@ -98,22 +98,22 @@ pub struct GenPerturbElementSet {
     pub element_set_number: i32,
 
     /// Orbital inclination \[degrees\]
-    pub inclination: f64,
+    pub inclination_deg: f64,
 
     /// Right ascension of the ascending node (RAAN) \[degrees\]
-    pub right_ascension_of_ascending_node: f64,
+    pub right_ascension_of_ascending_node_deg: f64,
 
     /// Orbital eccentricity \[\]
     pub eccentricity: f64,
 
     /// Argument of perigee \[degrees\]
-    pub argument_of_perigee: f64,
+    pub argument_of_perigee_deg: f64,
 
     /// Mean anomaly \[degrees\]
-    pub mean_anomaly: f64,
+    pub mean_anomaly_deg: f64,
 
     /// Mean motion \[revs/day\]
-    pub mean_motion: f64,
+    pub mean_motion_rev_per_day: f64,
 
     /// Revolution number at epoch \[revs\]
     pub revolution_number_at_epoch: i64,
@@ -541,13 +541,13 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     gp.epoch_datetime = dayofyr2utc(epoch_year, epoch_day).map_err(|_| GpError::InvalidTleEpoch)?;
 
     // 1st derivative of mean motion [revs/day^2]
-    gp.first_derivative_of_mean_motion = parse_tle_float(&line1[33..43])
+    gp.first_derivative_of_mean_motion_rev_per_day2 = parse_tle_float(&line1[33..43])
         .map(|v| v * 2.0)
         .filter(|v| v.is_finite())
         .ok_or(GpError::InvalidTleLine1)?;
 
     // 2nd derivative of mean motion [revs/days^3]
-    gp.second_derivative_of_mean_motion =
+    gp.second_derivative_of_mean_motion_rev_per_day3 =
         parse_tle_exp_field(&line1[44..52]).ok_or(GpError::InvalidTleLine1)? * 6.0;
 
     // B* [1/Earth Radii]
@@ -568,23 +568,23 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
         parse_tle_digits(line1[64..68].trim()).ok_or(GpError::InvalidTleLine1)?;
 
     // Inclination [degs]
-    gp.inclination = parse_tle_float(&line2[8..16]).ok_or(GpError::InvalidTleLine2)?;
+    gp.inclination_deg = parse_tle_float(&line2[8..16]).ok_or(GpError::InvalidTleLine2)?;
 
     // Right ascension of ascending node [degs]
-    gp.right_ascension_of_ascending_node =
+    gp.right_ascension_of_ascending_node_deg =
         parse_tle_float(&line2[17..25]).ok_or(GpError::InvalidTleLine2)?;
 
     // Eccentricity, with the decimal point assumed
     gp.eccentricity = parse_tle_implied_decimal(&line2[26..33]).ok_or(GpError::InvalidTleLine2)?;
 
     // Argument of perigee [degs]
-    gp.argument_of_perigee = parse_tle_float(&line2[34..42]).ok_or(GpError::InvalidTleLine2)?;
+    gp.argument_of_perigee_deg = parse_tle_float(&line2[34..42]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean anomaly [degs]
-    gp.mean_anomaly = parse_tle_float(&line2[43..51]).ok_or(GpError::InvalidTleLine2)?;
+    gp.mean_anomaly_deg = parse_tle_float(&line2[43..51]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean motion [revs/day]
-    gp.mean_motion = parse_tle_float(&line2[52..63]).ok_or(GpError::InvalidTleLine2)?;
+    gp.mean_motion_rev_per_day = parse_tle_float(&line2[52..63]).ok_or(GpError::InvalidTleLine2)?;
 
     // Revolution number at epoch
     gp.revolution_number_at_epoch = parse_tle_digits(line2[63..68].trim())
@@ -1225,10 +1225,10 @@ fn format_tle_line1(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     let epoch = format_tle_epoch(&gp.epoch_datetime)?;
 
     // 1st derivative of mean motion (TLE prints the stored value divided by 2)
-    let ndot = format_tle_ndot(gp.first_derivative_of_mean_motion / 2.0);
+    let ndot = format_tle_ndot(gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0);
 
     // 2nd derivative of mean motion (TLE prints the stored value divided by 6)
-    let nddot = format_tle_exp(gp.second_derivative_of_mean_motion / 6.0);
+    let nddot = format_tle_exp(gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0);
 
     // BSTAR drag term
     let bstar = format_tle_exp(gp.bstar);
@@ -1267,22 +1267,23 @@ fn format_tle_line2(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     let catalog = format_tle_catalog_number(gp.satellite_catalog_number)?;
 
     // Inclination [degs]
-    let inclination = format!("{:8.4}", gp.inclination);
+    let inclination = format!("{:8.4}", gp.inclination_deg);
 
     // Right ascension of ascending node [degs]
-    let right_ascension_of_ascending_node = format!("{:8.4}", gp.right_ascension_of_ascending_node);
+    let right_ascension_of_ascending_node =
+        format!("{:8.4}", gp.right_ascension_of_ascending_node_deg);
 
     // Eccentricity (decimal point assumed)
     let ecc = format_tle_eccentricity(gp.eccentricity);
 
     // Argument of perigee [degs]
-    let argument_of_perigee = format!("{:8.4}", gp.argument_of_perigee);
+    let argument_of_perigee = format!("{:8.4}", gp.argument_of_perigee_deg);
 
     // Mean anomaly [degs]
-    let mean_anomaly = format!("{:8.4}", gp.mean_anomaly);
+    let mean_anomaly = format!("{:8.4}", gp.mean_anomaly_deg);
 
     // Mean motion [revs/day]
-    let mean_motion = format!("{:11.8}", gp.mean_motion);
+    let mean_motion = format!("{:11.8}", gp.mean_motion_rev_per_day);
 
     // Revolution number at epoch (5 digits)
     let rev = format!("{:>5}", gp.revolution_number_at_epoch.rem_euclid(100000));
@@ -1314,15 +1315,15 @@ fn format_tle_line2(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
 fn check_gp_finite(gp: &GenPerturbElementSet) -> Result<(), GpError> {
     let values = [
-        gp.first_derivative_of_mean_motion,
-        gp.second_derivative_of_mean_motion,
+        gp.first_derivative_of_mean_motion_rev_per_day2,
+        gp.second_derivative_of_mean_motion_rev_per_day3,
         gp.bstar,
-        gp.inclination,
-        gp.right_ascension_of_ascending_node,
+        gp.inclination_deg,
+        gp.right_ascension_of_ascending_node_deg,
         gp.eccentricity,
-        gp.argument_of_perigee,
-        gp.mean_anomaly,
-        gp.mean_motion,
+        gp.argument_of_perigee_deg,
+        gp.mean_anomaly_deg,
+        gp.mean_motion_rev_per_day,
     ];
     if values.iter().all(|value| value.is_finite()) {
         Ok(())
@@ -1783,33 +1784,33 @@ where
         classification: omm_typed_value(lookup("CLASSIFICATION_TYPE"), "CLASSIFICATION_TYPE")?,
         international_designator: omm_typed_value(lookup("OBJECT_ID"), "OBJECT_ID")?,
         epoch_datetime: omm_typed_value(lookup("EPOCH"), "EPOCH")?,
-        first_derivative_of_mean_motion: omm_typed_value::<f64>(
+        first_derivative_of_mean_motion_rev_per_day2: omm_typed_value::<f64>(
             lookup("MEAN_MOTION_DOT"),
             "MEAN_MOTION_DOT",
         )? * 2.0,
-        second_derivative_of_mean_motion: omm_typed_value::<f64>(
+        second_derivative_of_mean_motion_rev_per_day3: omm_typed_value::<f64>(
             lookup("MEAN_MOTION_DDOT"),
             "MEAN_MOTION_DDOT",
         )? * 6.0,
         bstar: omm_typed_value(lookup("BSTAR"), "BSTAR")?,
         ephemeris_type: omm_typed_value(lookup("EPHEMERIS_TYPE"), "EPHEMERIS_TYPE")?,
         element_set_number: omm_typed_value(lookup("ELEMENT_SET_NO"), "ELEMENT_SET_NO")?,
-        inclination: omm_typed_value(lookup("INCLINATION"), "INCLINATION")?,
-        right_ascension_of_ascending_node: omm_typed_value(
+        inclination_deg: omm_typed_value(lookup("INCLINATION"), "INCLINATION")?,
+        right_ascension_of_ascending_node_deg: omm_typed_value(
             lookup("RA_OF_ASC_NODE"),
             "RA_OF_ASC_NODE",
         )?,
         eccentricity: omm_typed_value(lookup("ECCENTRICITY"), "ECCENTRICITY")?,
-        argument_of_perigee: omm_typed_value(lookup("ARG_OF_PERICENTER"), "ARG_OF_PERICENTER")?,
-        mean_anomaly: omm_typed_value(lookup("MEAN_ANOMALY"), "MEAN_ANOMALY")?,
-        mean_motion: omm_typed_value(lookup("MEAN_MOTION"), "MEAN_MOTION")?,
+        argument_of_perigee_deg: omm_typed_value(lookup("ARG_OF_PERICENTER"), "ARG_OF_PERICENTER")?,
+        mean_anomaly_deg: omm_typed_value(lookup("MEAN_ANOMALY"), "MEAN_ANOMALY")?,
+        mean_motion_rev_per_day: omm_typed_value(lookup("MEAN_MOTION"), "MEAN_MOTION")?,
         revolution_number_at_epoch: omm_typed_value(lookup("REV_AT_EPOCH"), "REV_AT_EPOCH")?,
         tle_checksum_valid: None,
     };
 
     // A finite field can still overflow when scaled by 2 or 6
-    if !gp.first_derivative_of_mean_motion.is_finite()
-        || !gp.second_derivative_of_mean_motion.is_finite()
+    if !gp.first_derivative_of_mean_motion_rev_per_day2.is_finite()
+        || !gp.second_derivative_of_mean_motion_rev_per_day3.is_finite()
     {
         return Err(GpError::InvalidOmmField);
     }
@@ -2045,8 +2046,8 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     check_omm_text(gp)?;
 
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     Ok(vec![
         // Header
@@ -2064,18 +2065,21 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> Result<String, GpError> {
         String::new(),
         // Mean elements
         format_kvn_line("EPOCH", &format_omm_epoch(&gp.epoch_datetime)?),
-        format_kvn_line("MEAN_MOTION", &format_omm_decimal(gp.mean_motion)),
+        format_kvn_line(
+            "MEAN_MOTION",
+            &format_omm_decimal(gp.mean_motion_rev_per_day),
+        ),
         format_kvn_line("ECCENTRICITY", &format_omm_decimal(gp.eccentricity)),
-        format_kvn_line("INCLINATION", &format_omm_decimal(gp.inclination)),
+        format_kvn_line("INCLINATION", &format_omm_decimal(gp.inclination_deg)),
         format_kvn_line(
             "RA_OF_ASC_NODE",
-            &format_omm_decimal(gp.right_ascension_of_ascending_node),
+            &format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
         ),
         format_kvn_line(
             "ARG_OF_PERICENTER",
-            &format_omm_decimal(gp.argument_of_perigee),
+            &format_omm_decimal(gp.argument_of_perigee_deg),
         ),
-        format_kvn_line("MEAN_ANOMALY", &format_omm_decimal(gp.mean_anomaly)),
+        format_kvn_line("MEAN_ANOMALY", &format_omm_decimal(gp.mean_anomaly_deg)),
         String::new(),
         // TLE / SGP4 parameters
         format_kvn_line("EPHEMERIS_TYPE", &gp.ephemeris_type.to_string()),
@@ -2508,8 +2512,8 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     check_omm_text(gp)?;
 
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     let mut xml = String::from("<omm id=\"CCSDS_OMM_VERS\" version=\"2.0\">\n");
     xml.push_str("<header><CREATION_DATE /><ORIGINATOR /></header>");
@@ -2527,7 +2531,7 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     ));
     xml.push_str(&format_xml_tag(
         "MEAN_MOTION",
-        &format_omm_decimal(gp.mean_motion),
+        &format_omm_decimal(gp.mean_motion_rev_per_day),
     ));
     xml.push_str(&format_xml_tag(
         "ECCENTRICITY",
@@ -2535,19 +2539,19 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     ));
     xml.push_str(&format_xml_tag(
         "INCLINATION",
-        &format_omm_decimal(gp.inclination),
+        &format_omm_decimal(gp.inclination_deg),
     ));
     xml.push_str(&format_xml_tag(
         "RA_OF_ASC_NODE",
-        &format_omm_decimal(gp.right_ascension_of_ascending_node),
+        &format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
     ));
     xml.push_str(&format_xml_tag(
         "ARG_OF_PERICENTER",
-        &format_omm_decimal(gp.argument_of_perigee),
+        &format_omm_decimal(gp.argument_of_perigee_deg),
     ));
     xml.push_str(&format_xml_tag(
         "MEAN_ANOMALY",
-        &format_omm_decimal(gp.mean_anomaly),
+        &format_omm_decimal(gp.mean_anomaly_deg),
     ));
     xml.push_str("</meanElements><tleParameters>");
     xml.push_str(&format_xml_tag(
@@ -3007,8 +3011,8 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     check_omm_text(gp)?;
 
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     let fields = [
         format!(
@@ -3027,7 +3031,7 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> Result<String, GpError> {
         ),
         format!(
             "        \"MEAN_MOTION\": {}",
-            format_omm_json_number(gp.mean_motion)?
+            format_omm_json_number(gp.mean_motion_rev_per_day)?
         ),
         format!(
             "        \"ECCENTRICITY\": {}",
@@ -3035,19 +3039,19 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> Result<String, GpError> {
         ),
         format!(
             "        \"INCLINATION\": {}",
-            format_omm_json_number(gp.inclination)?
+            format_omm_json_number(gp.inclination_deg)?
         ),
         format!(
             "        \"RA_OF_ASC_NODE\": {}",
-            format_omm_json_number(gp.right_ascension_of_ascending_node)?
+            format_omm_json_number(gp.right_ascension_of_ascending_node_deg)?
         ),
         format!(
             "        \"ARG_OF_PERICENTER\": {}",
-            format_omm_json_number(gp.argument_of_perigee)?
+            format_omm_json_number(gp.argument_of_perigee_deg)?
         ),
         format!(
             "        \"MEAN_ANOMALY\": {}",
-            format_omm_json_number(gp.mean_anomaly)?
+            format_omm_json_number(gp.mean_anomaly_deg)?
         ),
         format!("        \"EPHEMERIS_TYPE\": {}", gp.ephemeris_type),
         format!(
@@ -3417,19 +3421,19 @@ fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> Result<[String; 17], GpError>
     check_omm_text(gp)?;
 
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     Ok([
         gp.common_name.clone(),
         gp.international_designator.clone(),
         format_omm_epoch(&gp.epoch_datetime)?,
-        format_omm_decimal(gp.mean_motion),
+        format_omm_decimal(gp.mean_motion_rev_per_day),
         format_omm_decimal(gp.eccentricity),
-        format_omm_decimal(gp.inclination),
-        format_omm_decimal(gp.right_ascension_of_ascending_node),
-        format_omm_decimal(gp.argument_of_perigee),
-        format_omm_decimal(gp.mean_anomaly),
+        format_omm_decimal(gp.inclination_deg),
+        format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
+        format_omm_decimal(gp.argument_of_perigee_deg),
+        format_omm_decimal(gp.mean_anomaly_deg),
         gp.ephemeris_type.to_string(),
         format_omm_classification(gp.classification)?,
         gp.satellite_catalog_number.to_string(),
@@ -3974,15 +3978,15 @@ ISS (ZARYA)
 2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
 ";
         let setters: [fn(&mut GenPerturbElementSet, f64); 9] = [
-            |gp, v| gp.first_derivative_of_mean_motion = v,
-            |gp, v| gp.second_derivative_of_mean_motion = v,
+            |gp, v| gp.first_derivative_of_mean_motion_rev_per_day2 = v,
+            |gp, v| gp.second_derivative_of_mean_motion_rev_per_day3 = v,
             |gp, v| gp.bstar = v,
-            |gp, v| gp.inclination = v,
-            |gp, v| gp.right_ascension_of_ascending_node = v,
+            |gp, v| gp.inclination_deg = v,
+            |gp, v| gp.right_ascension_of_ascending_node_deg = v,
             |gp, v| gp.eccentricity = v,
-            |gp, v| gp.argument_of_perigee = v,
-            |gp, v| gp.mean_anomaly = v,
-            |gp, v| gp.mean_motion = v,
+            |gp, v| gp.argument_of_perigee_deg = v,
+            |gp, v| gp.mean_anomaly_deg = v,
+            |gp, v| gp.mean_motion_rev_per_day = v,
         ];
 
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -4479,7 +4483,7 @@ ISS (ZARYA)
             name,
             source,
             "n-dot",
-            gp.first_derivative_of_mean_motion,
+            gp.first_derivative_of_mean_motion_rev_per_day2,
             case.first_derivative_of_mean_motion,
         );
         assert_near(
@@ -4487,7 +4491,7 @@ ISS (ZARYA)
             name,
             source,
             "n-ddot",
-            gp.second_derivative_of_mean_motion,
+            gp.second_derivative_of_mean_motion_rev_per_day3,
             case.second_derivative_of_mean_motion,
         );
         assert_near(key, name, source, "bstar", gp.bstar, case.bstar);
@@ -4504,7 +4508,7 @@ ISS (ZARYA)
             name,
             source,
             "inclination",
-            gp.inclination,
+            gp.inclination_deg,
             case.inclination,
         );
         assert_near(
@@ -4512,7 +4516,7 @@ ISS (ZARYA)
             name,
             source,
             "raan",
-            gp.right_ascension_of_ascending_node,
+            gp.right_ascension_of_ascending_node_deg,
             case.right_ascension_of_ascending_node,
         );
         assert_near(
@@ -4528,7 +4532,7 @@ ISS (ZARYA)
             name,
             source,
             "argp",
-            gp.argument_of_perigee,
+            gp.argument_of_perigee_deg,
             case.argument_of_perigee,
         );
         assert_near(
@@ -4536,7 +4540,7 @@ ISS (ZARYA)
             name,
             source,
             "mean anomaly",
-            gp.mean_anomaly,
+            gp.mean_anomaly_deg,
             case.mean_anomaly,
         );
         assert_near(
@@ -4544,7 +4548,7 @@ ISS (ZARYA)
             name,
             source,
             "mean motion",
-            gp.mean_motion,
+            gp.mean_motion_rev_per_day,
             case.mean_motion,
         );
         assert_eq!(
@@ -4919,13 +4923,15 @@ ISS (ZARYA)
             exported.epoch_datetime.second
         );
         assert!(
-            (original.first_derivative_of_mean_motion - exported.first_derivative_of_mean_motion)
+            (original.first_derivative_of_mean_motion_rev_per_day2
+                - exported.first_derivative_of_mean_motion_rev_per_day2)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: n-dot"
         );
         assert!(
-            (original.second_derivative_of_mean_motion - exported.second_derivative_of_mean_motion)
+            (original.second_derivative_of_mean_motion_rev_per_day3
+                - exported.second_derivative_of_mean_motion_rev_per_day3)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: n-ddot"
@@ -4943,12 +4949,12 @@ ISS (ZARYA)
             "{label}: element_set_number"
         );
         assert!(
-            (original.inclination - exported.inclination).abs() < TLE_PARSE_TOL,
+            (original.inclination_deg - exported.inclination_deg).abs() < TLE_PARSE_TOL,
             "{label}: inclination"
         );
         assert!(
-            (original.right_ascension_of_ascending_node
-                - exported.right_ascension_of_ascending_node)
+            (original.right_ascension_of_ascending_node_deg
+                - exported.right_ascension_of_ascending_node_deg)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: raan"
@@ -4958,15 +4964,17 @@ ISS (ZARYA)
             "{label}: eccentricity"
         );
         assert!(
-            (original.argument_of_perigee - exported.argument_of_perigee).abs() < TLE_PARSE_TOL,
+            (original.argument_of_perigee_deg - exported.argument_of_perigee_deg).abs()
+                < TLE_PARSE_TOL,
             "{label}: argp"
         );
         assert!(
-            (original.mean_anomaly - exported.mean_anomaly).abs() < TLE_PARSE_TOL,
+            (original.mean_anomaly_deg - exported.mean_anomaly_deg).abs() < TLE_PARSE_TOL,
             "{label}: mean anomaly"
         );
         assert!(
-            (original.mean_motion - exported.mean_motion).abs() < TLE_PARSE_TOL,
+            (original.mean_motion_rev_per_day - exported.mean_motion_rev_per_day).abs()
+                < TLE_PARSE_TOL,
             "{label}: mean motion"
         );
         assert_eq!(

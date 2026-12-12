@@ -66,7 +66,7 @@ fn main() {
     // Print the result in TEME coordinates.
     println!(
         "{}\nr_TEME = {:.3?} km\nv_TEME = {:.3?} km/s",
-        tle_sgp4s[0].gp.common_name, state.position, state.velocity
+        tle_sgp4s[0].gp.common_name, state.position_km, state.velocity_km_per_s
     );
 }
 ```
@@ -102,7 +102,7 @@ let observations: Vec<_> = states
 let mut opts = FitOptions::default();
 opts.metadata.catalog_number = Some(25544);
 let result = fit_gp(&observations, &opts).unwrap();
-println!("RMS {:.1} m", result.rms_position.unwrap() * 1000.0);
+println!("RMS {:.1} m", result.rms_position_km.unwrap() * 1000.0);
 print!("{}", to_tle_string(&[result.sgp4]).unwrap());
 ```
 

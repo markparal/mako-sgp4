@@ -836,12 +836,12 @@ fn initialize(
     };
 
     // Extract General Perturbation (GP) Element Set contents in proper units
-    let i0 = deg2rad(gp.inclination); // [rad]
-    let n0_kozai = gp.mean_motion / XPDOTP; // [rad/min]
+    let i0 = deg2rad(gp.inclination_deg); // [rad]
+    let n0_kozai = gp.mean_motion_rev_per_day / XPDOTP; // [rad/min]
     let e0 = gp.eccentricity; // []
-    let omega0 = deg2rad(gp.argument_of_perigee); // [rad]
-    let raan0 = deg2rad(gp.right_ascension_of_ascending_node); // [rad]
-    let m0 = deg2rad(gp.mean_anomaly); // [rad]
+    let omega0 = deg2rad(gp.argument_of_perigee_deg); // [rad]
+    let raan0 = deg2rad(gp.right_ascension_of_ascending_node_deg); // [rad]
+    let m0 = deg2rad(gp.mean_anomaly_deg); // [rad]
 
     // Epoch elements must be physical. Propagation later allows e down to
     // -0.001 after drag, but an epoch eccentricity must not be negative
@@ -1731,7 +1731,7 @@ pub fn calc_theta_g(jd0: f64, jdfrac0: f64) -> f64 {
 /// // Propagate to the TLE epoch
 /// let state_vector = sgp4_prop_datetime(&sgp4, &sgp4.gp.epoch_datetime).unwrap();
 /// assert_eq!(state_vector.coordinate_frame, CoordinateFrame::TEME);
-/// assert!(state_vector.position[0].is_finite());
+/// assert!(state_vector.position_km[0].is_finite());
 /// ```
 ///
 /// # References
@@ -1796,7 +1796,7 @@ pub fn sgp4_prop_datetime(sgp4: &Sgp4, datetime: &DateTime) -> Result<StateVecto
 /// // Propagate 6 hours past epoch
 /// let state_vector = sgp4_prop_delta(&sgp4, 360.0).unwrap();
 /// assert_eq!(state_vector.coordinate_frame, CoordinateFrame::TEME);
-/// assert!(state_vector.position[0].is_finite());
+/// assert!(state_vector.position_km[0].is_finite());
 /// ```
 ///
 /// # References
@@ -2164,8 +2164,8 @@ pub fn sgp4_prop_delta(sgp4: &Sgp4, delta_t: f64) -> Result<StateVector, Sgp4Err
     }
 
     Ok(StateVector {
-        position: [rx, ry, rz],
-        velocity: [r_dot_x, r_dot_y, r_dot_z],
+        position_km: [rx, ry, rz],
+        velocity_km_per_s: [r_dot_x, r_dot_y, r_dot_z],
         coordinate_frame: CoordinateFrame::TEME,
     })
 }
@@ -2543,12 +2543,12 @@ mod tests {
     /// * If any component differs by at least the Vallado tolerance
     fn assert_state_near(key: &str, name: &str, t_mins: f64, got: &StateVector, row: &EphemRow) {
         let checks = [
-            ("Position x", got.position[0], row.rx),
-            ("Position y", got.position[1], row.ry),
-            ("Position z", got.position[2], row.rz),
-            ("Velocity x", got.velocity[0], row.vx),
-            ("Velocity y", got.velocity[1], row.vy),
-            ("Velocity z", got.velocity[2], row.vz),
+            ("Position x", got.position_km[0], row.rx),
+            ("Position y", got.position_km[1], row.ry),
+            ("Position z", got.position_km[2], row.rz),
+            ("Velocity x", got.velocity_km_per_s[0], row.vx),
+            ("Velocity y", got.velocity_km_per_s[1], row.vy),
+            ("Velocity z", got.velocity_km_per_s[2], row.vz),
         ];
         for (label, value, expected) in checks {
             assert!(
@@ -2607,7 +2607,7 @@ mod tests {
                 year: 1500,
                 ..utc_j2000()
             },
-            mean_motion: 15.0,
+            mean_motion_rev_per_day: 15.0,
             ..GenPerturbElementSet::default()
         };
         assert!(matches!(
@@ -2636,7 +2636,7 @@ mod tests {
     fn test_invalid_mean_motion() {
         let gp = GenPerturbElementSet {
             epoch_datetime: utc_j2000(),
-            mean_motion: 0.0,
+            mean_motion_rev_per_day: 0.0,
             ..GenPerturbElementSet::default()
         };
         assert!(matches!(
@@ -2645,7 +2645,7 @@ mod tests {
         ));
         for mean_motion in [-15.5, f64::NAN, f64::INFINITY] {
             let gp = GenPerturbElementSet {
-                mean_motion,
+                mean_motion_rev_per_day: mean_motion,
                 ..gp.clone()
             };
             assert!(matches!(
@@ -2880,8 +2880,12 @@ mod tests {
                     sgp4_prop_delta(&forced, row.t_mins),
                 );
                 let (a, b) = (a.expect("propagates"), b.expect("propagates"));
-                assert_eq!(a.position, b.position, "case {key} at {}", row.t_mins);
-                assert_eq!(a.velocity, b.velocity, "case {key} at {}", row.t_mins);
+                assert_eq!(a.position_km, b.position_km, "case {key} at {}", row.t_mins);
+                assert_eq!(
+                    a.velocity_km_per_s, b.velocity_km_per_s,
+                    "case {key} at {}",
+                    row.t_mins
+                );
             }
         }
         // The cases cover both values of every branch but the half day band
@@ -2897,9 +2901,9 @@ mod tests {
 
         // The half day bands: the Vallado cases don't cover them
         let mut heo = iss_sgp4().gp;
-        heo.mean_motion = 2.006;
-        heo.inclination = 63.4;
-        heo.argument_of_perigee = 270.0;
+        heo.mean_motion_rev_per_day = 2.006;
+        heo.inclination_deg = 63.4;
+        heo.argument_of_perigee_deg = 270.0;
         for (band, e) in [0.6, 0.68, 0.71, 0.72].into_iter().enumerate() {
             heo.eccentricity = e;
             let natural = init_sgp4(&heo, None).expect("initializes");
@@ -2916,9 +2920,9 @@ mod tests {
                     sgp4_prop_delta(&forced, t).expect("propagates"),
                     sgp4_prop_delta(&moved, t).expect("propagates"),
                 );
-                assert_eq!(a.position, b.position, "band {band} at {t}");
+                assert_eq!(a.position_km, b.position_km, "band {band} at {t}");
                 if t > 0.0 {
-                    assert_ne!(a.position, c.position, "band {band} at {t}");
+                    assert_ne!(a.position_km, c.position_km, "band {band} at {t}");
                 }
             }
         }
@@ -2934,7 +2938,7 @@ mod tests {
             sgp4_prop_delta(&sgp4, 1440.0).expect("propagates"),
             sgp4_prop_delta(&forced, 1440.0).expect("propagates"),
         );
-        assert_ne!(a.position, b.position);
+        assert_ne!(a.position_km, b.position_km);
     }
 
     /// Parse compact, split, and missing Vallado calendar stamps
@@ -3082,37 +3086,37 @@ mod tests {
         let checks = [
             (
                 "Position x",
-                got.position[0] * 1000.0,
+                got.position_km[0] * 1000.0,
                 expected[0],
                 PYTHON_SGP4_POS_TOL_M,
             ),
             (
                 "Position y",
-                got.position[1] * 1000.0,
+                got.position_km[1] * 1000.0,
                 expected[1],
                 PYTHON_SGP4_POS_TOL_M,
             ),
             (
                 "Position z",
-                got.position[2] * 1000.0,
+                got.position_km[2] * 1000.0,
                 expected[2],
                 PYTHON_SGP4_POS_TOL_M,
             ),
             (
                 "Velocity x",
-                got.velocity[0] * 1000.0,
+                got.velocity_km_per_s[0] * 1000.0,
                 expected[3],
                 PYTHON_SGP4_VEL_TOL_M_S,
             ),
             (
                 "Velocity y",
-                got.velocity[1] * 1000.0,
+                got.velocity_km_per_s[1] * 1000.0,
                 expected[4],
                 PYTHON_SGP4_VEL_TOL_M_S,
             ),
             (
                 "Velocity z",
-                got.velocity[2] * 1000.0,
+                got.velocity_km_per_s[2] * 1000.0,
                 expected[5],
                 PYTHON_SGP4_VEL_TOL_M_S,
             ),

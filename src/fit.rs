@@ -53,7 +53,7 @@
 //!   [`FitError::StartingGuessFailed`].
 //! - **Maneuvers.** One GP set can't describe the orbit before and after a
 //!   burn, so a fit across one returns a compromise with a large
-//!   `rms_position` and no error. With known maneuver times, split the
+//!   `rms_position_km` and no error. With known maneuver times, split the
 //!   observations at each one and fit each segment separately. Without them,
 //!   an RMS well above what is typical for the orbit class is the warning
 //!   sign, and a plot of in-track residuals against time shows a kink at the
@@ -63,7 +63,7 @@
 //!
 //! # Judging the result
 //!
-//! `rms_position` and the prediction error against held-out data are the
+//! `rms_position_km` and the prediction error against held-out data are the
 //! measures to trust. The covariance is the formal least-squares covariance,
 //! which assumes independent errors; SGP4's model error is correlated in
 //! time, so it is optimistic, more so the denser the sampling and the longer
@@ -127,8 +127,8 @@ use crate::time::{DateTime, Timezone, round_to_tle_epoch, utc2jday};
 /// };
 /// let measurement = FitMeasurement::State {
 ///     frame: CoordinateFrame::TEME,
-///     position: [6778.0, 0.0, 0.0],
-///     velocity: [0.0, 4.8, 5.9],
+///     position_km: [6778.0, 0.0, 0.0],
+///     velocity_km_per_s: [0.0, 4.8, 5.9],
 ///     noise: None,
 /// };
 /// let obs = new_fit_observation(datetime, measurement);
@@ -267,7 +267,7 @@ pub struct FitOptions {
 /// // Summarize a fit: position RMS in meters and the number kept
 /// fn summarize(result: &FitResult) -> (Option<f64>, usize) {
 ///     let kept = result.residuals.len() - result.rejected.len();
-///     (result.rms_position.map(|rms| rms * 1000.0), kept)
+///     (result.rms_position_km.map(|rms| rms * 1000.0), kept)
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -279,11 +279,11 @@ pub struct FitResult {
     /// Unweighted RMS of the 3D position residuals over kept observations
     /// \[km\]; `None` if no kept observation has a position, which no current
     /// [`FitMeasurement`] kind allows
-    pub rms_position: Option<f64>,
+    pub rms_position_km: Option<f64>,
 
     /// Unweighted RMS of the 3D velocity residuals over kept observations
     /// \[km/s\]; `None` if no kept observation has a velocity
-    pub rms_velocity: Option<f64>,
+    pub rms_velocity_km_per_s: Option<f64>,
 
     /// One residual per input observation, in input order, including
     /// rejected ones
@@ -324,7 +324,7 @@ pub struct FitResult {
 ///
 /// // Radial position error of one observation, in meters
 /// fn radial_meters(residual: &FitResidual) -> Option<f64> {
-///     residual.position_ric.map(|ric| ric[0] * 1000.0)
+///     residual.position_ric_km.map(|ric| ric[0] * 1000.0)
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -332,19 +332,19 @@ pub struct FitResult {
 pub struct FitResidual {
     /// Position residual in TEME \[km\]; `None` for an observation without a
     /// position, which no current [`FitMeasurement`] kind is
-    pub position: Option<[f64; 3]>,
+    pub position_km: Option<[f64; 3]>,
 
     /// Velocity residual in TEME \[km/s\]; `None` for an observation without a
     /// velocity
-    pub velocity: Option<[f64; 3]>,
+    pub velocity_km_per_s: Option<[f64; 3]>,
 
     /// Position residual in radial, in-track, cross-track axes \[km\]; `None`
-    /// when `position` is
-    pub position_ric: Option<[f64; 3]>,
+    /// when `position_km` is
+    pub position_ric_km: Option<[f64; 3]>,
 
     /// TEME velocity residual rotated into the RIC axes \[km/s\]; not the rate
-    /// of change of the RIC position error. `None` when `velocity` is
-    pub velocity_ric: Option<[f64; 3]>,
+    /// of change of the RIC position error. `None` when `velocity_km_per_s` is
+    pub velocity_ric_km_per_s: Option<[f64; 3]>,
 }
 
 /// A validated observation, ready for the noise model
@@ -409,22 +409,22 @@ struct EquinoctialElements {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ClassicalElements {
     /// Mean motion \[revs/day\]
-    pub mean_motion: f64,
+    pub mean_motion_rev_per_day: f64,
 
     /// Eccentricity \[\]
     pub eccentricity: f64,
 
     /// Inclination \[degrees\]
-    pub inclination: f64,
+    pub inclination_deg: f64,
 
     /// Right ascension of the ascending node \[degrees\]
-    pub right_ascension_of_ascending_node: f64,
+    pub right_ascension_of_ascending_node_deg: f64,
 
     /// Argument of perigee \[degrees\]
-    pub argument_of_perigee: f64,
+    pub argument_of_perigee_deg: f64,
 
     /// Mean anomaly \[degrees\]
-    pub mean_anomaly: f64,
+    pub mean_anomaly_deg: f64,
 }
 
 /// Result of the fixed-point loop
@@ -725,18 +725,18 @@ struct OutlierFit {
 /// // A GPS state with 10 m and 1 cm/s measurement noise
 /// let state = FitMeasurement::State {
 ///     frame: CoordinateFrame::TEME,
-///     position: [6778.0, 0.0, 0.0],
-///     velocity: [0.0, 4.8, 5.9],
+///     position_km: [6778.0, 0.0, 0.0],
+///     velocity_km_per_s: [0.0, 4.8, 5.9],
 ///     noise: Some(FitStateNoise::Sigmas {
-///         position: 0.010,
-///         velocity: 1e-5,
+///         position_km: 0.010,
+///         velocity_km_per_s: 1e-5,
 ///     }),
 /// };
 ///
 /// // A radar position with 100 m isotropic measurement noise
 /// let position = FitMeasurement::Position {
 ///     frame: CoordinateFrame::TEME,
-///     position: [6778.0, 0.0, 0.0],
+///     position_km: [6778.0, 0.0, 0.0],
 ///     noise: Some(FitPositionNoise::Sigma(0.1)),
 /// };
 ///
@@ -754,10 +754,10 @@ pub enum FitMeasurement {
         frame: CoordinateFrame,
 
         /// Position \[km\]
-        position: [f64; 3],
+        position_km: [f64; 3],
 
         /// Velocity \[km/s\]
-        velocity: [f64; 3],
+        velocity_km_per_s: [f64; 3],
 
         /// Measurement noise; `None` uses the model-error term only
         noise: Option<FitStateNoise>,
@@ -769,7 +769,7 @@ pub enum FitMeasurement {
         frame: CoordinateFrame,
 
         /// Position \[km\]
-        position: [f64; 3],
+        position_km: [f64; 3],
 
         /// Measurement noise; `None` uses the model-error term only
         noise: Option<FitPositionNoise>,
@@ -788,8 +788,8 @@ pub enum FitMeasurement {
 ///
 /// // 10 m position noise, 1 cm/s velocity noise, no correlation
 /// let noise = FitStateNoise::Sigmas {
-///     position: 0.010,
-///     velocity: 1e-5,
+///     position_km: 0.010,
+///     velocity_km_per_s: 1e-5,
 /// };
 ///
 /// assert!(matches!(noise, FitStateNoise::Sigmas { .. }));
@@ -803,10 +803,10 @@ pub enum FitStateNoise {
     /// Isotropic one-sigma noise, each finite and at least 0
     Sigmas {
         /// Position sigma \[km\]
-        position: f64,
+        position_km: f64,
 
         /// Velocity sigma \[km/s\]
-        velocity: f64,
+        velocity_km_per_s: f64,
     },
 
     /// Full covariance of position then velocity, including position-velocity
@@ -912,10 +912,10 @@ enum CheckedMeasurement {
     /// Full state
     State {
         /// Position \[km\]
-        position: [f64; 3],
+        position_km: [f64; 3],
 
         /// Velocity \[km/s\]
-        velocity: [f64; 3],
+        velocity_km_per_s: [f64; 3],
 
         /// Factor of the measurement noise of position then velocity
         /// \[km, km/s\]
@@ -925,7 +925,7 @@ enum CheckedMeasurement {
     /// Position only
     Position {
         /// Position \[km\]
-        position: [f64; 3],
+        position_km: [f64; 3],
 
         /// Factor of the measurement noise \[km\]
         sensor_factor: [[f64; 3]; 3],
@@ -1518,7 +1518,7 @@ const FLOOR_SEARCH_MOVES: usize = 32;
 /// };
 /// let position = FitMeasurement::Position {
 ///     frame: CoordinateFrame::TEME,
-///     position: [6778.0, 0.0, 0.0],
+///     position_km: [6778.0, 0.0, 0.0],
 ///     noise: Some(FitPositionNoise::Sigma(0.1)),
 /// };
 /// let obs = new_fit_observation(datetime, position);
@@ -1608,14 +1608,14 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 ///     let measurement = if k % 2 == 0 {
 ///         FitMeasurement::State {
 ///             frame: CoordinateFrame::TEME,
-///             position: state.position,
-///             velocity: state.velocity,
+///             position_km: state.position_km,
+///             velocity_km_per_s: state.velocity_km_per_s,
 ///             noise: None,
 ///         }
 ///     } else {
 ///         FitMeasurement::Position {
 ///             frame: CoordinateFrame::TEME,
-///             position: state.position,
+///             position_km: state.position_km,
 ///             noise: Some(FitPositionNoise::Sigma(0.1)),
 ///         }
 ///     };
@@ -1629,13 +1629,13 @@ pub fn new_fit_observation(datetime: DateTime, measurement: FitMeasurement) -> F
 /// let result = fit_gp(&observations, &opts).unwrap();
 ///
 /// // The fit reproduces the TLE's orbit to well under a meter
-/// assert!(result.rms_position.unwrap() < 1e-3);
-/// assert!(result.rms_velocity.unwrap() < 1e-6);
+/// assert!(result.rms_position_km.unwrap() < 1e-3);
+/// assert!(result.rms_velocity_km_per_s.unwrap() < 1e-6);
 /// assert_eq!(result.sgp4.gp.satellite_catalog_number, 25544);
 /// assert_eq!(result.residuals.len(), observations.len());
-/// assert!(result.residuals[1].velocity.is_none());
-/// assert!(result.residuals[0].position_ric.unwrap()[0].abs() < 1e-3);
-/// assert!(result.residuals[0].velocity_ric.is_some());
+/// assert!(result.residuals[1].velocity_km_per_s.is_none());
+/// assert!(result.residuals[0].position_ric_km.unwrap()[0].abs() < 1e-3);
+/// assert!(result.residuals[0].velocity_ric_km_per_s.is_some());
 /// assert!(result.rejected.is_empty());
 /// assert!(result.covariance[0][0] > 0.0);
 /// assert_eq!(result.retrograde_factor, 1.0);
@@ -1788,8 +1788,8 @@ fn validate_observation(
     let measurement = match obs.measurement {
         FitMeasurement::State {
             frame,
-            position,
-            velocity,
+            position_km: position,
+            velocity_km_per_s: velocity,
             noise,
         } => {
             let (position, velocity) = match frame {
@@ -1801,8 +1801,8 @@ fn validate_observation(
             let cov = match noise {
                 None => [[0.0; 6]; 6],
                 Some(FitStateNoise::Sigmas {
-                    position: sigma_r,
-                    velocity: sigma_v,
+                    position_km: sigma_r,
+                    velocity_km_per_s: sigma_v,
                 }) => {
                     let var_r = checked_variance(sigma_r).ok_or_else(invalid)?;
                     let var_v = checked_variance(sigma_v).ok_or_else(invalid)?;
@@ -1811,14 +1811,14 @@ fn validate_observation(
                 Some(FitStateNoise::Covariance(cov)) => cov,
             };
             CheckedMeasurement::State {
-                position,
-                velocity,
+                position_km: position,
+                velocity_km_per_s: velocity,
                 sensor_factor: checked_noise_factor(&cov).ok_or_else(invalid)?,
             }
         }
         FitMeasurement::Position {
             frame,
-            position,
+            position_km: position,
             noise,
         } => {
             let position = match frame {
@@ -1835,7 +1835,7 @@ fn validate_observation(
                 Some(FitPositionNoise::Covariance(cov)) => cov,
             };
             CheckedMeasurement::Position {
-                position,
+                position_km: position,
                 sensor_factor: checked_noise_factor(&cov).ok_or_else(invalid)?,
             }
         }
@@ -2200,12 +2200,12 @@ fn equinoctial_to_classical(elements: &EquinoctialElements, f_r: f64) -> Classic
 
     let rad = 180.0 / PI;
     ClassicalElements {
-        mean_motion: elements.n * MINUTES_PER_DAY / (2.0 * PI),
+        mean_motion_rev_per_day: elements.n * MINUTES_PER_DAY / (2.0 * PI),
         eccentricity: e,
-        inclination: i * rad,
-        right_ascension_of_ascending_node: wrap_degrees(raan * rad),
-        argument_of_perigee: wrap_degrees(argp * rad),
-        mean_anomaly: wrap_degrees(ma * rad),
+        inclination_deg: i * rad,
+        right_ascension_of_ascending_node_deg: wrap_degrees(raan * rad),
+        argument_of_perigee_deg: wrap_degrees(argp * rad),
+        mean_anomaly_deg: wrap_degrees(ma * rad),
     }
 }
 
@@ -2436,8 +2436,14 @@ fn starting_guess(
     if let Some(initial) = &opts.initial_guess {
         let sgp4 = init_sgp4(initial, Some(&wgs)).map_err(FitError::Sgp4)?;
         let state = sgp4_prop_datetime(&sgp4, epoch).map_err(FitError::Sgp4)?;
-        let guess = fixed_point(&state.position, &state.velocity, epoch, bstar, &wgs)
-            .ok_or(FitError::StartingGuessFailed)?;
+        let guess = fixed_point(
+            &state.position_km,
+            &state.velocity_km_per_s,
+            epoch,
+            bstar,
+            &wgs,
+        )
+        .ok_or(FitError::StartingGuessFailed)?;
         let n0 = guess.elements.n;
         return Ok(StartingGuess {
             elements: guess.elements,
@@ -2539,12 +2545,12 @@ fn element_set(
     GenPerturbElementSet {
         epoch_datetime: *epoch,
         bstar,
-        inclination: ce.inclination,
-        right_ascension_of_ascending_node: ce.right_ascension_of_ascending_node,
+        inclination_deg: ce.inclination_deg,
+        right_ascension_of_ascending_node_deg: ce.right_ascension_of_ascending_node_deg,
         eccentricity: ce.eccentricity,
-        argument_of_perigee: ce.argument_of_perigee,
-        mean_anomaly: ce.mean_anomaly,
-        mean_motion: ce.mean_motion,
+        argument_of_perigee_deg: ce.argument_of_perigee_deg,
+        mean_anomaly_deg: ce.mean_anomaly_deg,
+        mean_motion_rev_per_day: ce.mean_motion_rev_per_day,
         classification: 'U',
         ..Default::default()
     }
@@ -2618,9 +2624,10 @@ fn fixed_point(
         }
         let sgp4 = init_sgp4(&element_set(&x, f_r, bstar, epoch), Some(wgs)).ok()?;
         let state = sgp4_prop_delta(&sgp4, 0.0).ok()?;
-        let osculating = state_to_equinoctial(&state.position, &state.velocity, wgs.mu, f_r)?;
-        let dr = norm(&core::array::from_fn(|k| state.position[k] - r[k]));
-        let dv = norm(&core::array::from_fn(|k| state.velocity[k] - v[k]));
+        let osculating =
+            state_to_equinoctial(&state.position_km, &state.velocity_km_per_s, wgs.mu, f_r)?;
+        let dr = norm(&core::array::from_fn(|k| state.position_km[k] - r[k]));
+        let dv = norm(&core::array::from_fn(|k| state.velocity_km_per_s[k] - v[k]));
         let mismatch = (dr / FIXED_POINT_TOL_POSITION).max(dv / FIXED_POINT_TOL_VELOCITY);
         let result = FixedPoint {
             elements: x,
@@ -2828,7 +2835,13 @@ fn guess_at_epoch(
     }
     let first = fixed_point(r, v, source, bstar, wgs)?;
     let state = sgp4_prop_datetime(&first.sgp4, epoch).ok()?;
-    fixed_point(&state.position, &state.velocity, epoch, bstar, wgs)
+    fixed_point(
+        &state.position_km,
+        &state.velocity_km_per_s,
+        epoch,
+        bstar,
+        wgs,
+    )
 }
 
 /// Starting candidates built from the data
@@ -2876,7 +2889,9 @@ fn data_candidates(
             .iter()
             .any(|c| minutes_since_epoch(observations[c.source].time, obs.time) == 0.0);
         let CheckedMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } = obs.measurement
         else {
             continue;
@@ -3076,8 +3091,14 @@ fn position_noise(measurement: &CheckedMeasurement) -> f64 {
 /// * `r` - Its position \[km\]
 fn observed_position(measurement: &CheckedMeasurement) -> [f64; 3] {
     match measurement {
-        CheckedMeasurement::State { position, .. }
-        | CheckedMeasurement::Position { position, .. } => *position,
+        CheckedMeasurement::State {
+            position_km: position,
+            ..
+        }
+        | CheckedMeasurement::Position {
+            position_km: position,
+            ..
+        } => *position,
     }
 }
 
@@ -3646,21 +3667,26 @@ fn observed_minus_computed(
 ) -> ([f64; 6], usize) {
     match measurement {
         CheckedMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } => {
             let y = core::array::from_fn(|k| {
                 if k < 3 {
-                    position[k] - state.position[k]
+                    position[k] - state.position_km[k]
                 } else {
-                    velocity[k - 3] - state.velocity[k - 3]
+                    velocity[k - 3] - state.velocity_km_per_s[k - 3]
                 }
             });
             (y, 6)
         }
-        CheckedMeasurement::Position { position, .. } => {
+        CheckedMeasurement::Position {
+            position_km: position,
+            ..
+        } => {
             let mut y = [0.0; 6];
             for k in 0..3 {
-                y[k] = position[k] - state.position[k];
+                y[k] = position[k] - state.position_km[k];
             }
             (y, 3)
         }
@@ -6156,12 +6182,17 @@ fn above_noise(measurement: &CheckedMeasurement, state: &StateVector) -> bool {
     };
     let (dr, dv) = match measurement {
         CheckedMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } => (
-            error(position, &state.position),
-            error(velocity, &state.velocity),
+            error(position, &state.position_km),
+            error(velocity, &state.velocity_km_per_s),
         ),
-        CheckedMeasurement::Position { position, .. } => (error(position, &state.position), 0.0),
+        CheckedMeasurement::Position {
+            position_km: position,
+            ..
+        } => (error(position, &state.position_km), 0.0),
     };
     !(dr <= OUTLIER_POSITION_FLOOR && dv <= OUTLIER_VELOCITY_FLOOR)
 }
@@ -6263,12 +6294,12 @@ fn finish(
             .collect();
         (!squares.is_empty()).then(|| sqrt(squares.iter().sum::<f64>() / squares.len() as f64))
     };
-    let rms_position = rms(|res| res.position);
-    let rms_velocity = rms(|res| res.velocity);
+    let rms_position = rms(|res| res.position_km);
+    let rms_velocity = rms(|res| res.velocity_km_per_s);
     Ok(FitResult {
         sgp4,
-        rms_position,
-        rms_velocity,
+        rms_position_km: rms_position,
+        rms_velocity_km_per_s: rms_velocity,
         residuals,
         rejected: Vec::new(),
         covariance,
@@ -6393,9 +6424,10 @@ fn output_element_set(
     );
     let initial = opts.initial_guess.as_ref();
     let meta = &opts.metadata;
-    gp.first_derivative_of_mean_motion = initial.map_or(0.0, |g| g.first_derivative_of_mean_motion);
-    gp.second_derivative_of_mean_motion =
-        initial.map_or(0.0, |g| g.second_derivative_of_mean_motion);
+    gp.first_derivative_of_mean_motion_rev_per_day2 =
+        initial.map_or(0.0, |g| g.first_derivative_of_mean_motion_rev_per_day2);
+    gp.second_derivative_of_mean_motion_rev_per_day3 =
+        initial.map_or(0.0, |g| g.second_derivative_of_mean_motion_rev_per_day3);
     gp.common_name = meta
         .name
         .clone()
@@ -6449,9 +6481,12 @@ fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -
     };
     let dt = minutes_since_epoch(jd0, jd1);
     let rad_per_min = 2.0 * PI / MINUTES_PER_DAY;
-    let n_bar = 0.5 * (from.mean_motion + to.mean_motion) * rad_per_min;
+    let n_bar = 0.5 * (from.mean_motion_rev_per_day + to.mean_motion_rev_per_day) * rad_per_min;
     let u = |gp: &GenPerturbElementSet| {
-        rem_euclid(deg2rad(gp.argument_of_perigee + gp.mean_anomaly), 2.0 * PI)
+        rem_euclid(
+            deg2rad(gp.argument_of_perigee_deg + gp.mean_anomaly_deg),
+            2.0 * PI,
+        )
     };
     let k = round((n_bar * dt - (u(to) - u(from))) / (2.0 * PI));
     from.revolution_number_at_epoch.saturating_add(k as i64)
@@ -6474,26 +6509,31 @@ fn advanced_rev_number(from: &GenPerturbElementSet, to: &GenPerturbElementSet) -
 /// * [`FitError::Sgp4`] - If SGP4 can't propagate to the observation time
 fn fit_residual(sgp4: &Sgp4, obs: &CheckedObservation) -> Result<FitResidual, FitError> {
     let state = sgp4_prop_datetime(sgp4, &obs.datetime).map_err(FitError::Sgp4)?;
-    let (r, v) = (&state.position, &state.velocity);
+    let (r, v) = (&state.position_km, &state.velocity_km_per_s);
     let radial = unit(r);
     let cross_track = unit(&cross(r, v));
     let in_track = cross(&cross_track, &radial);
     let ric = |d: &[f64; 3]| [dot(d, &radial), dot(d, &in_track), dot(d, &cross_track)];
     let (position, velocity) = match &obs.measurement {
         CheckedMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } => {
             let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - v[k]);
             (Some(*position), Some(dv))
         }
-        CheckedMeasurement::Position { position, .. } => (Some(*position), None),
+        CheckedMeasurement::Position {
+            position_km: position,
+            ..
+        } => (Some(*position), None),
     };
     let dr = position.map(|p| core::array::from_fn(|k| p[k] - r[k]));
     Ok(FitResidual {
-        position: dr,
-        velocity,
-        position_ric: dr.map(|d| ric(&d)),
-        velocity_ric: velocity.map(|dv| ric(&dv)),
+        position_km: dr,
+        velocity_km_per_s: velocity,
+        position_ric_km: dr.map(|d| ric(&d)),
+        velocity_ric_km_per_s: velocity.map(|dv| ric(&dv)),
     })
 }
 
@@ -6671,10 +6711,10 @@ mod tests {
     ///   they use
     fn classical_to_equinoctial(classical: &ClassicalElements) -> (EquinoctialElements, f64) {
         let deg = PI / 180.0;
-        let i = classical.inclination * deg;
-        let raan = classical.right_ascension_of_ascending_node * deg;
-        let argp = classical.argument_of_perigee * deg;
-        let ma = classical.mean_anomaly * deg;
+        let i = classical.inclination_deg * deg;
+        let raan = classical.right_ascension_of_ascending_node_deg * deg;
+        let argp = classical.argument_of_perigee_deg * deg;
+        let ma = classical.mean_anomaly_deg * deg;
         let f_r = retrograde_factor(i);
 
         // tan(i/2) = sin(i)/(1 + cos(i)), and its reciprocal sin(i)/(1 - cos(i)),
@@ -6688,7 +6728,7 @@ mod tests {
         let e = classical.eccentricity;
 
         let elements = EquinoctialElements {
-            n: classical.mean_motion * 2.0 * PI / MINUTES_PER_DAY,
+            n: classical.mean_motion_rev_per_day * 2.0 * PI / MINUTES_PER_DAY,
             a_f: e * cos(lon_peri),
             a_g: e * sin(lon_peri),
             chi: tan_half * sin(raan),
@@ -6712,12 +6752,12 @@ mod tests {
     /// * `classical` - The elements
     fn classical(n: f64, e: f64, i: f64, raan: f64, argp: f64, ma: f64) -> ClassicalElements {
         ClassicalElements {
-            mean_motion: n,
+            mean_motion_rev_per_day: n,
             eccentricity: e,
-            inclination: i,
-            right_ascension_of_ascending_node: raan,
-            argument_of_perigee: argp,
-            mean_anomaly: ma,
+            inclination_deg: i,
+            right_ascension_of_ascending_node_deg: raan,
+            argument_of_perigee_deg: argp,
+            mean_anomaly_deg: ma,
         }
     }
 
@@ -6744,17 +6784,17 @@ mod tests {
     /// * `(r, v)` - The position \[km\] and velocity \[km/s\]
     fn two_body_state(ce: &ClassicalElements, mu: f64) -> ([f64; 3], [f64; 3]) {
         let deg = PI / 180.0;
-        let n = ce.mean_motion * 2.0 * PI / 86400.0;
+        let n = ce.mean_motion_rev_per_day * 2.0 * PI / 86400.0;
         let a = powf(mu / (n * n), 1.0 / 3.0);
         let e = ce.eccentricity;
         let (i, raan, argp) = (
-            ce.inclination * deg,
-            ce.right_ascension_of_ascending_node * deg,
-            ce.argument_of_perigee * deg,
+            ce.inclination_deg * deg,
+            ce.right_ascension_of_ascending_node_deg * deg,
+            ce.argument_of_perigee_deg * deg,
         );
 
         // Solve Kepler's equation for the eccentric anomaly
-        let ma = ce.mean_anomaly * deg;
+        let ma = ce.mean_anomaly_deg * deg;
         let mut ea = ma;
         for _ in 0..50 {
             ea -= (ea - e * sin(ea) - ma) / (1.0 - e * cos(ea));
@@ -6825,21 +6865,24 @@ mod tests {
             assert_eq!(f_r, if case.2 <= 90.0 { 1.0 } else { -1.0 });
 
             let back = equinoctial_to_classical(&eq, f_r);
-            assert!(abs(back.mean_motion - ce.mean_motion) < 1e-13 * ce.mean_motion);
+            assert!(
+                abs(back.mean_motion_rev_per_day - ce.mean_motion_rev_per_day)
+                    < 1e-13 * ce.mean_motion_rev_per_day
+            );
             assert!(abs(back.eccentricity - ce.eccentricity) < 1e-15);
             assert!(
-                abs(back.inclination - ce.inclination) < 1e-11,
+                abs(back.inclination_deg - ce.inclination_deg) < 1e-11,
                 "i = {}",
                 case.2
             );
             assert!(
                 angle_diff(
-                    back.right_ascension_of_ascending_node,
-                    ce.right_ascension_of_ascending_node
+                    back.right_ascension_of_ascending_node_deg,
+                    ce.right_ascension_of_ascending_node_deg
                 ) < 1e-10
             );
-            assert!(angle_diff(back.argument_of_perigee, ce.argument_of_perigee) < 1e-8);
-            assert!(angle_diff(back.mean_anomaly, ce.mean_anomaly) < 1e-8);
+            assert!(angle_diff(back.argument_of_perigee_deg, ce.argument_of_perigee_deg) < 1e-8);
+            assert!(angle_diff(back.mean_anomaly_deg, ce.mean_anomaly_deg) < 1e-8);
 
             let again = classical_to_equinoctial(&back).0;
             for (x, y) in [
@@ -6877,10 +6920,10 @@ mod tests {
                 };
                 let ce = equinoctial_to_classical(&eq, f_r);
                 assert_eq!(ce.eccentricity, 0.0);
-                assert_eq!(ce.inclination, inclination);
-                assert_eq!(ce.argument_of_perigee, 0.0);
-                assert_eq!(ce.right_ascension_of_ascending_node, 0.0);
-                assert!(abs(ce.mean_anomaly - 180.0 / PI) < 1e-12);
+                assert_eq!(ce.inclination_deg, inclination);
+                assert_eq!(ce.argument_of_perigee_deg, 0.0);
+                assert_eq!(ce.right_ascension_of_ascending_node_deg, 0.0);
+                assert!(abs(ce.mean_anomaly_deg - 180.0 / PI) < 1e-12);
             }
         }
 
@@ -6894,9 +6937,9 @@ mod tests {
             lambda: 2.0,
         };
         let ce = equinoctial_to_classical(&eq, 1.0);
-        assert_eq!(ce.argument_of_perigee, 0.0);
+        assert_eq!(ce.argument_of_perigee_deg, 0.0);
         let raan = atan2(0.3, 0.4);
-        assert!(abs(ce.mean_anomaly - wrap_degrees((2.0 - raan) * 180.0 / PI)) < 1e-12);
+        assert!(abs(ce.mean_anomaly_deg - wrap_degrees((2.0 - raan) * 180.0 / PI)) < 1e-12);
     }
 
     /// Exact-zero elements propagate as the conversion intends
@@ -6928,12 +6971,12 @@ mod tests {
         let build = |ce: &ClassicalElements, raan: f64, argp: f64, ma: f64| {
             let gp = GenPerturbElementSet {
                 epoch_datetime: epoch,
-                inclination: ce.inclination,
-                right_ascension_of_ascending_node: wrap_degrees(raan),
+                inclination_deg: ce.inclination_deg,
+                right_ascension_of_ascending_node_deg: wrap_degrees(raan),
                 eccentricity: ce.eccentricity,
-                argument_of_perigee: wrap_degrees(argp),
-                mean_anomaly: wrap_degrees(ma),
-                mean_motion: ce.mean_motion,
+                argument_of_perigee_deg: wrap_degrees(argp),
+                mean_anomaly_deg: wrap_degrees(ma),
+                mean_motion_rev_per_day: ce.mean_motion_rev_per_day,
                 bstar: 1e-4,
                 classification: 'U',
                 ..Default::default()
@@ -6943,7 +6986,9 @@ mod tests {
         let distance = |a: &crate::sgp4::Sgp4, b: &crate::sgp4::Sgp4, tsince: f64| {
             let s1 = sgp4_prop_delta(a, tsince).expect("propagates");
             let s2 = sgp4_prop_delta(b, tsince).expect("propagates");
-            norm(&core::array::from_fn(|k| s1.position[k] - s2.position[k]))
+            norm(&core::array::from_fn(|k| {
+                s1.position_km[k] - s2.position_km[k]
+            }))
         };
         let n = 15.2 * 2.0 * PI / MINUTES_PER_DAY;
 
@@ -6959,14 +7004,14 @@ mod tests {
                 lambda: 1.0,
             };
             let ce = equinoctial_to_classical(&eq, f_r);
-            assert_eq!(ce.inclination, inclination);
-            assert_eq!(ce.right_ascension_of_ascending_node, 0.0);
-            let zeroed = build(&ce, 0.0, ce.argument_of_perigee, ce.mean_anomaly);
+            assert_eq!(ce.inclination_deg, inclination);
+            assert_eq!(ce.right_ascension_of_ascending_node_deg, 0.0);
+            let zeroed = build(&ce, 0.0, ce.argument_of_perigee_deg, ce.mean_anomaly_deg);
             let node_split = build(
                 &ce,
                 50.0,
-                ce.argument_of_perigee - f_r * 50.0,
-                ce.mean_anomaly,
+                ce.argument_of_perigee_deg - f_r * 50.0,
+                ce.mean_anomaly_deg,
             );
             for tsince in [0.0, 45.0, 720.0, 1440.0] {
                 let d = distance(&zeroed, &node_split, tsince);
@@ -6983,9 +7028,9 @@ mod tests {
                 ..eq
             };
             let ce = equinoctial_to_classical(&eq, f_r);
-            assert_eq!(ce.argument_of_perigee, 0.0);
-            let zeroed = build(&ce, 0.0, 0.0, ce.mean_anomaly);
-            let perigee_split = build(&ce, 0.0, 37.0, ce.mean_anomaly - 37.0);
+            assert_eq!(ce.argument_of_perigee_deg, 0.0);
+            let zeroed = build(&ce, 0.0, 0.0, ce.mean_anomaly_deg);
+            let perigee_split = build(&ce, 0.0, 37.0, ce.mean_anomaly_deg - 37.0);
             let a_km = powf(WGS72.mu / (n / 60.0 * n / 60.0), 1.0 / 3.0);
             let d = distance(&zeroed, &perigee_split, 0.0);
             assert!(
@@ -7158,8 +7203,8 @@ mod tests {
             time_at(minute, 0.0),
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: [6778.0, 0.0, 0.0],
-                velocity: [0.0, 4.8, 5.9],
+                position_km: [6778.0, 0.0, 0.0],
+                velocity_km_per_s: [0.0, 4.8, 5.9],
                 noise,
             },
         )
@@ -7178,7 +7223,7 @@ mod tests {
             time_at(minute, 0.0),
             FitMeasurement::Position {
                 frame: CoordinateFrame::TEME,
-                position: [6778.0, 0.0, 0.0],
+                position_km: [6778.0, 0.0, 0.0],
                 noise,
             },
         )
@@ -7359,17 +7404,29 @@ mod tests {
 
         // Non-finite position or velocity
         let mut obs = state_at(0, None);
-        if let FitMeasurement::State { position, .. } = &mut obs.measurement {
+        if let FitMeasurement::State {
+            position_km: position,
+            ..
+        } = &mut obs.measurement
+        {
             position[1] = nan;
         }
         bad.push(obs);
         let mut obs = state_at(0, None);
-        if let FitMeasurement::State { velocity, .. } = &mut obs.measurement {
+        if let FitMeasurement::State {
+            velocity_km_per_s: velocity,
+            ..
+        } = &mut obs.measurement
+        {
             velocity[2] = f64::INFINITY;
         }
         bad.push(obs);
         let mut obs = position_at(0, None);
-        if let FitMeasurement::Position { position, .. } = &mut obs.measurement {
+        if let FitMeasurement::Position {
+            position_km: position,
+            ..
+        } = &mut obs.measurement
+        {
             position[0] = f64::NEG_INFINITY;
         }
         bad.push(obs);
@@ -7392,15 +7449,15 @@ mod tests {
             bad.push(state_at(
                 0,
                 Some(FitStateNoise::Sigmas {
-                    position: 0.01,
-                    velocity: sigma,
+                    position_km: 0.01,
+                    velocity_km_per_s: sigma,
                 }),
             ));
             bad.push(state_at(
                 0,
                 Some(FitStateNoise::Sigmas {
-                    position: sigma,
-                    velocity: 1e-5,
+                    position_km: sigma,
+                    velocity_km_per_s: 1e-5,
                 }),
             ));
         }
@@ -7485,8 +7542,8 @@ mod tests {
         );
         let none = checked_noise(&state_at(0, None));
         let zero_sigmas = FitStateNoise::Sigmas {
-            position: 0.0,
-            velocity: -0.0,
+            position_km: 0.0,
+            velocity_km_per_s: -0.0,
         };
         assert_eq!(none, checked_noise(&state_at(0, Some(zero_sigmas))));
 
@@ -7499,8 +7556,8 @@ mod tests {
             ))
         );
         let sigmas = FitStateNoise::Sigmas {
-            position: 0.01,
-            velocity: 1e-5,
+            position_km: 0.01,
+            velocity_km_per_s: 1e-5,
         };
         let diag = FitStateNoise::Covariance(diagonal(core::array::from_fn(|i| {
             if i < 3 { 0.01 * 0.01 } else { 1e-5 * 1e-5 }
@@ -7641,15 +7698,15 @@ mod tests {
         assert_eq!(
             checked[0].measurement,
             CheckedMeasurement::Position {
-                position: [6778.0, 0.0, 0.0],
+                position_km: [6778.0, 0.0, 0.0],
                 sensor_factor: checked_noise_factor(&diagonal([0.1 * 0.1; 3])).unwrap(),
             }
         );
         assert_eq!(
             checked[1].measurement,
             CheckedMeasurement::State {
-                position: [6778.0, 0.0, 0.0],
-                velocity: [0.0, 4.8, 5.9],
+                position_km: [6778.0, 0.0, 0.0],
+                velocity_km_per_s: [0.0, 4.8, 5.9],
                 sensor_factor: [[0.0; 6]; 6],
             }
         );
@@ -7788,8 +7845,8 @@ mod tests {
             model(&position_at(0, Some(FitPositionNoise::Sigma(0.0))))
         );
         let sigmas = FitStateNoise::Sigmas {
-            position: 0.3,
-            velocity: 2e-4,
+            position_km: 0.3,
+            velocity_km_per_s: 2e-4,
         };
         let cov = FitStateNoise::Covariance(diagonal(core::array::from_fn(|i| {
             if i < 3 { 0.3 * 0.3 } else { 2e-4 * 2e-4 }
@@ -7799,8 +7856,8 @@ mod tests {
             model(&state_at(0, Some(cov)))
         );
         let zero = FitStateNoise::Sigmas {
-            position: 0.0,
-            velocity: 0.0,
+            position_km: 0.0,
+            velocity_km_per_s: 0.0,
         };
         assert_eq!(model(&state_at(0, None)), model(&state_at(0, Some(zero))));
 
@@ -7988,12 +8045,12 @@ mod tests {
     fn molniya() -> Sgp4 {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.74,
-            inclination: 63.4,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 270.0,
-            mean_anomaly: 5.0,
+            inclination_deg: 63.4,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 270.0,
+            mean_anomaly_deg: 5.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -8019,14 +8076,14 @@ mod tests {
         let measurement = if with_velocity {
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: state.position,
-                velocity: state.velocity,
+                position_km: state.position_km,
+                velocity_km_per_s: state.velocity_km_per_s,
                 noise: None,
             }
         } else {
             FitMeasurement::Position {
                 frame: CoordinateFrame::TEME,
-                position: state.position,
+                position_km: state.position_km,
                 noise: None,
             }
         };
@@ -8069,7 +8126,14 @@ mod tests {
     /// * `dr` - The offset \[km\]
     fn glitch_position(obs: &mut FitObservation, dr: [f64; 3]) {
         match &mut obs.measurement {
-            FitMeasurement::State { position, .. } | FitMeasurement::Position { position, .. } => {
+            FitMeasurement::State {
+                position_km: position,
+                ..
+            }
+            | FitMeasurement::Position {
+                position_km: position,
+                ..
+            } => {
                 for k in 0..3 {
                     position[k] += dr[k];
                 }
@@ -8156,7 +8220,9 @@ mod tests {
     fn distance(a: &Sgp4, b: &Sgp4, datetime: &DateTime) -> f64 {
         let sa = sgp4_prop_datetime(a, datetime).expect("propagates");
         let sb = sgp4_prop_datetime(b, datetime).expect("propagates");
-        norm(&core::array::from_fn(|k| sa.position[k] - sb.position[k]))
+        norm(&core::array::from_fn(|k| {
+            sa.position_km[k] - sb.position_km[k]
+        }))
     }
 
     /// The fixed-point loop recovers the Orekit cases
@@ -8178,22 +8244,28 @@ mod tests {
             let tle = crate::gp::from_tle_lines(line1, line2, None).unwrap();
             let epoch = tle.gp.epoch_datetime;
             let state = sgp4_prop_delta(&tle, 0.0).unwrap();
-            let fp = fixed_point(&state.position, &state.velocity, &epoch, 0.0, &WGS72)
-                .expect("loop runs");
+            let fp = fixed_point(
+                &state.position_km,
+                &state.velocity_km_per_s,
+                &epoch,
+                0.0,
+                &WGS72,
+            )
+            .expect("loop runs");
             assert!(fp.mismatch < 1.0, "O{}: q = {}", case + 1, fp.mismatch);
             assert_eq!(fp.sgp4.branches, tle.branches);
 
             let gp = element_set(&fp.elements, fp.retrograde_factor, 0.0, &epoch);
             let pairs = [
-                (gp.mean_motion, tle.gp.mean_motion),
+                (gp.mean_motion_rev_per_day, tle.gp.mean_motion_rev_per_day),
                 (gp.eccentricity, tle.gp.eccentricity),
-                (gp.inclination, tle.gp.inclination),
+                (gp.inclination_deg, tle.gp.inclination_deg),
                 (
-                    gp.right_ascension_of_ascending_node,
-                    tle.gp.right_ascension_of_ascending_node,
+                    gp.right_ascension_of_ascending_node_deg,
+                    tle.gp.right_ascension_of_ascending_node_deg,
                 ),
-                (gp.argument_of_perigee, tle.gp.argument_of_perigee),
-                (gp.mean_anomaly, tle.gp.mean_anomaly),
+                (gp.argument_of_perigee_deg, tle.gp.argument_of_perigee_deg),
+                (gp.mean_anomaly_deg, tle.gp.mean_anomaly_deg),
             ];
             for (k, (got, want)) in pairs.iter().enumerate() {
                 let rel = abs(got - want) / abs(*want);
@@ -8212,8 +8284,8 @@ mod tests {
         let tle = crate::gp::from_tle_lines(line1, line2, None).unwrap();
         let state = sgp4_prop_delta(&tle, 0.0).unwrap();
         let fp = fixed_point(
-            &state.position,
-            &state.velocity,
+            &state.position_km,
+            &state.velocity_km_per_s,
             &tle.gp.epoch_datetime,
             0.0,
             &WGS72,
@@ -8225,12 +8297,12 @@ mod tests {
         // Same root as the TLE, compared in equinoctial elements because the
         // node of a 0.0042-degree orbit is poorly defined
         let ce = classical(
-            tle.gp.mean_motion,
+            tle.gp.mean_motion_rev_per_day,
             tle.gp.eccentricity,
-            tle.gp.inclination,
-            tle.gp.right_ascension_of_ascending_node,
-            tle.gp.argument_of_perigee,
-            tle.gp.mean_anomaly,
+            tle.gp.inclination_deg,
+            tle.gp.right_ascension_of_ascending_node_deg,
+            tle.gp.argument_of_perigee_deg,
+            tle.gp.mean_anomaly_deg,
         );
         let (want, f_r) = classical_to_equinoctial(&ce);
         assert_eq!(fp.retrograde_factor, f_r);
@@ -8279,16 +8351,22 @@ mod tests {
             source,
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: state.position,
-                velocity: state.velocity,
+                position_km: state.position_km,
+                velocity_km_per_s: state.velocity_km_per_s,
                 noise: None,
             },
         );
         let g = guess(&[obs], &FitOptions::default()).expect("guess");
         let epoch = day(TRUTH_DAY);
         let at_epoch = sgp4_prop_datetime(&iss, &epoch).unwrap();
-        let single = fixed_point(&at_epoch.position, &at_epoch.velocity, &epoch, 0.0, &WGS72)
-            .expect("loop runs");
+        let single = fixed_point(
+            &at_epoch.position_km,
+            &at_epoch.velocity_km_per_s,
+            &epoch,
+            0.0,
+            &WGS72,
+        )
+        .expect("loop runs");
         for minutes in [0.0, -60.0] {
             let d = distance(
                 &g.sgp4,
@@ -8312,7 +8390,9 @@ mod tests {
             let obs = observe(&truth, source_day, true);
             let g = guess(&[obs], &epoch_opts(epoch_day)).expect("guess");
             let FitMeasurement::State {
-                position, velocity, ..
+                position_km: position,
+                velocity_km_per_s: velocity,
+                ..
             } = obs.measurement
             else {
                 unreachable!()
@@ -8322,7 +8402,7 @@ mod tests {
             let target = sgp4_prop_datetime(&first.sgp4, &epoch).unwrap();
             let got = sgp4_prop_delta(&g.sgp4, 0.0).unwrap();
             let dr = norm(&core::array::from_fn(|k| {
-                got.position[k] - target.position[k]
+                got.position_km[k] - target.position_km[k]
             }));
             assert!(dr < tol, "source {source_day}, epoch {epoch_day}: {dr} km");
             assert_eq!(live_branches(&g.branches), live_branches(&truth.branches));
@@ -8364,7 +8444,7 @@ mod tests {
         assert_eq!(g.bstar, iss.gp.bstar);
 
         let mut bad = iss.gp.clone();
-        bad.mean_motion = 0.0;
+        bad.mean_motion_rev_per_day = 0.0;
         opts.initial_guess = Some(bad);
         assert!(matches!(
             guess(&observations, &opts),
@@ -8404,8 +8484,8 @@ mod tests {
         for obs in &mut observations[3..] {
             if let FitMeasurement::State { noise, .. } = &mut obs.measurement {
                 *noise = Some(FitStateNoise::Sigmas {
-                    position: 1.0,
-                    velocity: 1e-3,
+                    position_km: 1.0,
+                    velocity_km_per_s: 1e-3,
                 });
             }
         }
@@ -8476,7 +8556,7 @@ mod tests {
                 .collect();
             assert_eq!(motions.len(), 3);
             assert_eq!(g.n0, median(&motions));
-            let kozai = rad_per_min(truth.gp.mean_motion);
+            let kozai = rad_per_min(truth.gp.mean_motion_rev_per_day);
             assert!(
                 abs(g.n0 / kozai - 1.0) < 1e-6,
                 "n0 {} against {kozai}",
@@ -8494,7 +8574,11 @@ mod tests {
         // second-nearest state, which raises its apogee
         let iss = truth(2);
         let mut observations = observe_every(&iss, TRUTH_DAY, 30.0, 3, true);
-        if let FitMeasurement::State { velocity, .. } = &mut observations[1].measurement {
+        if let FitMeasurement::State {
+            velocity_km_per_s: velocity,
+            ..
+        } = &mut observations[1].measurement
+        {
             for v in velocity.iter_mut() {
                 *v *= 1.03;
             }
@@ -8718,7 +8802,7 @@ mod tests {
 
         // 500 km along the orbit normal, about 4 degrees out of the plane
         let state = sgp4_prop_datetime(&iss, &observations[50].datetime).unwrap();
-        let h = cross(&state.position, &state.velocity);
+        let h = cross(&state.position_km, &state.velocity_km_per_s);
         let hn = norm(&h);
         glitch_position(
             &mut observations[50],
@@ -8823,8 +8907,8 @@ mod tests {
             day(TRUTH_DAY),
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: [7000.0, 0.0, 0.0],
-                velocity: [0.0, 12.0, 0.0],
+                position_km: [7000.0, 0.0, 0.0],
+                velocity_km_per_s: [0.0, 12.0, 0.0],
                 noise: None,
             },
         );
@@ -8844,12 +8928,12 @@ mod tests {
     fn sun_synchronous() -> Sgp4 {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 14.6,
+            mean_motion_rev_per_day: 14.6,
             eccentricity: 0.002,
-            inclination: 98.7,
-            right_ascension_of_ascending_node: 30.0,
-            argument_of_perigee: 80.0,
-            mean_anomaly: 200.0,
+            inclination_deg: 98.7,
+            right_ascension_of_ascending_node_deg: 30.0,
+            argument_of_perigee_deg: 80.0,
+            mean_anomaly_deg: 200.0,
             bstar: 5e-5,
             classification: 'U',
             ..Default::default()
@@ -8930,7 +9014,7 @@ mod tests {
         let mut observations = observe_every(&iss, TRUTH_DAY, 1.0, 21, false);
         let last = observations.len() - 1;
         let state = sgp4_prop_datetime(&iss, &observations[last].datetime).unwrap();
-        let h = cross(&state.position, &state.velocity);
+        let h = cross(&state.position_km, &state.velocity_km_per_s);
         let hn = norm(&h);
         glitch_position(
             &mut observations[last],
@@ -9088,7 +9172,11 @@ mod tests {
     fn test_failed_state_replaced() {
         let iss = truth(2);
         let mut observations = observe_every(&iss, TRUTH_DAY, 10.0, 4, true);
-        if let FitMeasurement::State { velocity, .. } = &mut observations[3].measurement {
+        if let FitMeasurement::State {
+            velocity_km_per_s: velocity,
+            ..
+        } = &mut observations[3].measurement
+        {
             for v in velocity.iter_mut() {
                 *v *= 2.0;
             }
@@ -9113,7 +9201,9 @@ mod tests {
         let g = guess(&[obs], &epoch_opts(TRUTH_DAY)).expect("guess");
         assert_eq!(g.retrograde_factor, -1.0);
         let FitMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } = obs.measurement
         else {
             unreachable!()
@@ -9186,7 +9276,9 @@ mod tests {
         };
         let g = guess(&[obs], &opts).expect("guess");
         let FitMeasurement::State {
-            position, velocity, ..
+            position_km: position,
+            velocity_km_per_s: velocity,
+            ..
         } = obs.measurement
         else {
             unreachable!()
@@ -9196,7 +9288,7 @@ mod tests {
         let target = sgp4_prop_datetime(&first.sgp4, &epoch).unwrap();
         let got = sgp4_prop_delta(&g.sgp4, 0.0).unwrap();
         let dr = norm(&core::array::from_fn(|k| {
-            got.position[k] - target.position[k]
+            got.position_km[k] - target.position_km[k]
         }));
         assert!(dr < 1e-7, "{dr} km");
         assert_eq!(g.sgp4.wgs.mu, WGS84.mu);
@@ -9214,12 +9306,12 @@ mod tests {
     fn test_flags_at_fit_epoch() {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 6.4005,
+            mean_motion_rev_per_day: 6.4005,
             eccentricity: 0.45,
-            inclination: 30.0,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 90.0,
-            mean_anomaly: 0.0,
+            inclination_deg: 30.0,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 90.0,
+            mean_anomaly_deg: 0.0,
             bstar: 0.01,
             classification: 'U',
             ..Default::default()
@@ -9246,12 +9338,12 @@ mod tests {
     fn truth_unknowns(truth: &Sgp4) -> ([f64; UNKNOWNS], f64) {
         let gp = &truth.gp;
         let ce = classical(
-            gp.mean_motion,
+            gp.mean_motion_rev_per_day,
             gp.eccentricity,
-            gp.inclination,
-            gp.right_ascension_of_ascending_node,
-            gp.argument_of_perigee,
-            gp.mean_anomaly,
+            gp.inclination_deg,
+            gp.right_ascension_of_ascending_node_deg,
+            gp.argument_of_perigee_deg,
+            gp.mean_anomaly_deg,
         );
         let (elements, f_r) = classical_to_equinoctial(&ce);
         (unknowns(&elements, gp.bstar), f_r)
@@ -9323,12 +9415,12 @@ mod tests {
     fn twelve_hour() -> Sgp4 {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 2.0056,
+            mean_motion_rev_per_day: 2.0056,
             eccentricity: 0.01,
-            inclination: 55.0,
-            right_ascension_of_ascending_node: 120.0,
-            argument_of_perigee: 30.0,
-            mean_anomaly: 200.0,
+            inclination_deg: 55.0,
+            right_ascension_of_ascending_node_deg: 120.0,
+            argument_of_perigee_deg: 30.0,
+            mean_anomaly_deg: 200.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -9539,14 +9631,19 @@ mod tests {
     fn add_noise(obs: &mut FitObservation, sigma_r: f64, sigma_v: f64, rng: &mut u64) {
         match &mut obs.measurement {
             FitMeasurement::State {
-                position, velocity, ..
+                position_km: position,
+                velocity_km_per_s: velocity,
+                ..
             } => {
                 for k in 0..3 {
                     position[k] += sigma_r * gaussian(rng);
                     velocity[k] += sigma_v * gaussian(rng);
                 }
             }
-            FitMeasurement::Position { position, .. } => {
+            FitMeasurement::Position {
+                position_km: position,
+                ..
+            } => {
                 for p in position.iter_mut() {
                     *p += sigma_r * gaussian(rng);
                 }
@@ -9702,12 +9799,12 @@ mod tests {
     fn gate_base() -> GenPerturbElementSet {
         GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 6.4,
+            mean_motion_rev_per_day: 6.4,
             eccentricity: 0.1,
-            inclination: 30.0,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 90.0,
-            mean_anomaly: 0.0,
+            inclination_deg: 30.0,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 90.0,
+            mean_anomaly_deg: 0.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -9729,19 +9826,19 @@ mod tests {
         let base = gate_base();
         let (deep, _) = gate(
             &base,
-            |gp, v| gp.mean_motion = v,
+            |gp, v| gp.mean_motion_rev_per_day = v,
             |s| s.deep_space,
             6.3,
             6.5,
         );
         let mut deep_gp = base.clone();
-        deep_gp.mean_motion = deep * (1.0 - 3e-8);
+        deep_gp.mean_motion_rev_per_day = deep * (1.0 - 3e-8);
 
         let mut half_gp = GenPerturbElementSet {
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.7,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             ..base.clone()
         };
         let (_, e_in) = gate(
@@ -9964,12 +10061,12 @@ mod tests {
             .gp;
         for (name, [n, e, i, raan, argp, ma, bstar], days) in cases {
             let gp = GenPerturbElementSet {
-                mean_motion: n,
+                mean_motion_rev_per_day: n,
                 eccentricity: e,
-                inclination: i,
-                right_ascension_of_ascending_node: raan,
-                argument_of_perigee: argp,
-                mean_anomaly: ma,
+                inclination_deg: i,
+                right_ascension_of_ascending_node_deg: raan,
+                argument_of_perigee_deg: argp,
+                mean_anomaly_deg: ma,
                 bstar,
                 ..base.clone()
             };
@@ -9987,8 +10084,8 @@ mod tests {
                         datetime,
                         FitMeasurement::State {
                             frame: CoordinateFrame::TEME,
-                            position: state.position,
-                            velocity: state.velocity,
+                            position_km: state.position_km,
+                            velocity_km_per_s: state.velocity_km_per_s,
                             noise: None,
                         },
                     )
@@ -9996,7 +10093,7 @@ mod tests {
                 .collect();
             let result = fit_gp(&obs, &FitOptions::default())
                 .unwrap_or_else(|err| panic!("{name}: {err:?}"));
-            let rms = result.rms_position.expect("states have positions");
+            let rms = result.rms_position_km.expect("states have positions");
             assert!(rms < 3e-3, "{name}: {rms} km");
         }
     }
@@ -10024,9 +10121,9 @@ mod tests {
                 Err(err) => panic!("{days} days: {err:?}"),
             };
             assert!(
-                result.rms_position.expect("positions") < 1e-6,
+                result.rms_position_km.expect("positions") < 1e-6,
                 "{days} days: {}",
-                result.rms_position.expect("positions")
+                result.rms_position_km.expect("positions")
             );
             assert!(result.rejected.is_empty());
         }
@@ -10116,8 +10213,8 @@ mod tests {
                 tle.gp.epoch_datetime,
                 FitMeasurement::State {
                     frame: CoordinateFrame::TEME,
-                    position: state.position,
-                    velocity: state.velocity,
+                    position_km: state.position_km,
+                    velocity_km_per_s: state.velocity_km_per_s,
                     noise: None,
                 },
             );
@@ -10168,7 +10265,8 @@ mod tests {
     #[test]
     fn test_noisy_convergence() {
         let t = truth(2);
-        let sigma_v = rad_per_min(t.gp.mean_motion) / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
+        let sigma_v =
+            rad_per_min(t.gp.mean_motion_rev_per_day) / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
         for (with_velocity, step) in [(true, 20.0), (false, 10.0)] {
             let mut rng = 2024u64;
             let count = (2.0 * MINUTES_PER_DAY / step) as usize + 1;
@@ -10215,13 +10313,13 @@ mod tests {
         };
         // e = 0.69, away from the half-day coefficient bands at 0.65 and 0.70
         let half = GenPerturbElementSet {
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.69,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             ..base.clone()
         };
-        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion_rev_per_day = v;
         let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
         let (deep, near) = gate(&base, n_set, |s| s.deep_space, 6.3, 6.5);
         let (w_in, w_out) = gate(&whole, n_set, |s| s.whole_day_resonance, 1.1, 1.3);
@@ -10340,35 +10438,35 @@ mod tests {
     fn test_element_edges_both_sides() {
         let leo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 15.5,
+            mean_motion_rev_per_day: 15.5,
             eccentricity: 0.01,
-            inclination: 51.6,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 0.0,
-            mean_anomaly: 0.0,
+            inclination_deg: 51.6,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 0.0,
+            mean_anomaly_deg: 0.0,
             bstar: 1e-3,
             classification: 'U',
             ..Default::default()
         };
         let geo = GenPerturbElementSet {
-            mean_motion: 1.0027,
+            mean_motion_rev_per_day: 1.0027,
             eccentricity: 3e-4,
-            inclination: 3.0,
-            right_ascension_of_ascending_node: 80.0,
+            inclination_deg: 3.0,
+            right_ascension_of_ascending_node_deg: 80.0,
             bstar: 1e-4,
             ..leo.clone()
         };
         let heo = GenPerturbElementSet {
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.7,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             bstar: 1e-4,
             ..leo.clone()
         };
-        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion_rev_per_day = v;
         let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
-        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination = v;
+        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination_deg = v;
         let c3 = GenPerturbElementSet {
             eccentricity: 1e-4,
             ..leo.clone()
@@ -10518,32 +10616,32 @@ mod tests {
     fn test_edge_values() {
         let leo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 15.5,
+            mean_motion_rev_per_day: 15.5,
             eccentricity: 0.01,
-            inclination: 51.6,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 0.0,
-            mean_anomaly: 0.0,
+            inclination_deg: 51.6,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 0.0,
+            mean_anomaly_deg: 0.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
         };
         let geo = GenPerturbElementSet {
-            mean_motion: 1.0027,
+            mean_motion_rev_per_day: 1.0027,
             eccentricity: 3e-4,
-            inclination: 3.0,
+            inclination_deg: 3.0,
             ..leo.clone()
         };
         let heo = GenPerturbElementSet {
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.7,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             ..leo.clone()
         };
-        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion_rev_per_day = v;
         let e_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.eccentricity = v;
-        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination = v;
+        let i_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.inclination_deg = v;
         let c3 = GenPerturbElementSet {
             eccentricity: 1e-4,
             ..leo.clone()
@@ -10831,12 +10929,12 @@ mod tests {
     ) {
         let gp = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 15.5,
+            mean_motion_rev_per_day: 15.5,
             eccentricity: 2e-4,
-            inclination: 51.6,
-            right_ascension_of_ascending_node: 10.0,
-            argument_of_perigee: 0.0,
-            mean_anomaly: 0.0,
+            inclination_deg: 51.6,
+            right_ascension_of_ascending_node_deg: 10.0,
+            argument_of_perigee_deg: 0.0,
+            mean_anomaly_deg: 0.0,
             bstar: 1e-3,
             classification: 'U',
             ..Default::default()
@@ -10984,10 +11082,10 @@ mod tests {
     fn test_first_crossed() {
         let heo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.69,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -11019,9 +11117,9 @@ mod tests {
     fn test_edge_side_on_threshold() {
         let leo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 15.5,
+            mean_motion_rev_per_day: 15.5,
             eccentricity: C3_E,
-            inclination: 51.6,
+            inclination_deg: 51.6,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -11032,9 +11130,9 @@ mod tests {
         assert_eq!(edge_side(&s, Edge::C3), -1.0);
 
         let heo = GenPerturbElementSet {
-            mean_motion: 2.006,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            mean_motion_rev_per_day: 2.006,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             ..leo
         };
         let at = |e: f64| {
@@ -11070,10 +11168,10 @@ mod tests {
     fn test_band_crossing_run() {
         let heo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 2.006,
+            mean_motion_rev_per_day: 2.006,
             eccentricity: 0.72,
-            inclination: 63.4,
-            argument_of_perigee: 270.0,
+            inclination_deg: 63.4,
+            argument_of_perigee_deg: 270.0,
             bstar: 1e-4,
             classification: 'U',
             ..Default::default()
@@ -11273,10 +11371,10 @@ mod tests {
     fn test_noisy_both_sides() {
         let leo = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 15.5,
+            mean_motion_rev_per_day: 15.5,
             eccentricity: 1e-4,
-            inclination: 51.6,
-            right_ascension_of_ascending_node: 10.0,
+            inclination_deg: 51.6,
+            right_ascension_of_ascending_node_deg: 10.0,
             bstar: 1e-3,
             classification: 'U',
             ..Default::default()
@@ -11290,7 +11388,7 @@ mod tests {
             for seed in 1..=6u64 {
                 let mut rng = 2024 + seed;
                 let mut obs = observe_every(&t, TRUTH_DAY, 10.0, 145, true);
-                let sigma_v = rad_per_min(leo.mean_motion) / SECONDS_PER_MINUTE * sigma;
+                let sigma_v = rad_per_min(leo.mean_motion_rev_per_day) / SECONDS_PER_MINUTE * sigma;
                 for ob in obs.iter_mut() {
                     add_noise(ob, sigma, sigma_v, &mut rng);
                 }
@@ -11335,7 +11433,7 @@ mod tests {
         for &j in &kept {
             let a = sgp4_prop_delta(&fitted, problem.taus[j]).expect("propagates");
             let b = sgp4_prop_delta(&t, problem.taus[j]).expect("propagates");
-            let d: [f64; 3] = core::array::from_fn(|c| a.position[c] - b.position[c]);
+            let d: [f64; 3] = core::array::from_fn(|c| a.position_km[c] - b.position_km[c]);
             assert!(norm(&d) < 1e-6, "{} km at {}", norm(&d), problem.taus[j]);
         }
     }
@@ -11353,9 +11451,9 @@ mod tests {
     fn test_one_sided_where_sgp4_fails() {
         let base = GenPerturbElementSet {
             epoch_datetime: day(TRUTH_DAY),
-            mean_motion: 16.3,
+            mean_motion_rev_per_day: 16.3,
             eccentricity: 1e-3,
-            inclination: 51.6,
+            inclination_deg: 51.6,
             bstar: 1e-3,
             classification: 'U',
             ..Default::default()
@@ -11517,7 +11615,7 @@ mod tests {
     fn test_lm_damping_limit() {
         let t = truth(2);
         let mut burned = t.gp.clone();
-        burned.mean_motion += 0.5;
+        burned.mean_motion_rev_per_day += 0.5;
         let after = init_sgp4(&burned, None).expect("initializes");
         let obs = observe_every(&after, TRUTH_DAY, 30.0, 145, true);
         let mut opts = epoch_opts(TRUTH_DAY);
@@ -11537,14 +11635,14 @@ mod tests {
             Err(FitError::NotConverged(result)) => {
                 assert!(result.iterations >= 1);
                 assert!(
-                    result.rms_position.expect("positions") > 100.0,
+                    result.rms_position_km.expect("positions") > 100.0,
                     "{}",
-                    result.rms_position.expect("positions")
+                    result.rms_position_km.expect("positions")
                 );
             }
             Ok(result) => panic!(
                 "converged, RMS {} km",
-                result.rms_position.expect("positions")
+                result.rms_position_km.expect("positions")
             ),
             Err(err) => panic!("{err:?}"),
         }
@@ -11563,7 +11661,7 @@ mod tests {
     #[test]
     fn test_single_state_across_edge() {
         let base = gate_base();
-        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion = v;
+        let n_set: fn(&mut GenPerturbElementSet, f64) = |gp, v| gp.mean_motion_rev_per_day = v;
         let (deep, near) = gate(&base, n_set, |s| s.deep_space, 6.3, 6.5);
         let truth_gp = with_value(&base, n_set, deep * (1.0 - 1e-6));
         let t = init_sgp4(&truth_gp, None).expect("initializes");
@@ -11592,9 +11690,9 @@ mod tests {
         let result = fit_gp(&obs, &opts).expect("fits");
         assert!(result.sgp4.deep_space);
         assert!(
-            result.rms_position.expect("positions") < 1e-6,
+            result.rms_position_km.expect("positions") < 1e-6,
             "{}",
-            result.rms_position.expect("positions")
+            result.rms_position_km.expect("positions")
         );
         assert_eq!(result.variance_factor, None);
     }
@@ -11674,8 +11772,8 @@ mod tests {
             datetime,
             FitMeasurement::State {
                 frame: CoordinateFrame::TEME,
-                position: state.position,
-                velocity: state.velocity,
+                position_km: state.position_km,
+                velocity_km_per_s: state.velocity_km_per_s,
                 noise: None,
             },
         );
@@ -11722,16 +11820,16 @@ mod tests {
                 let result = fit_gp(&[obs], &opts).expect("fits");
                 let (g, t) = (&result.sgp4.gp, &tle.gp);
                 for (name, fit, want) in [
-                    ("n", g.mean_motion, t.mean_motion),
+                    ("n", g.mean_motion_rev_per_day, t.mean_motion_rev_per_day),
                     ("e", g.eccentricity, t.eccentricity),
-                    ("i", g.inclination, t.inclination),
+                    ("i", g.inclination_deg, t.inclination_deg),
                     (
                         "node",
-                        g.right_ascension_of_ascending_node,
-                        t.right_ascension_of_ascending_node,
+                        g.right_ascension_of_ascending_node_deg,
+                        t.right_ascension_of_ascending_node_deg,
                     ),
-                    ("argp", g.argument_of_perigee, t.argument_of_perigee),
-                    ("M", g.mean_anomaly, t.mean_anomaly),
+                    ("argp", g.argument_of_perigee_deg, t.argument_of_perigee_deg),
+                    ("M", g.mean_anomaly_deg, t.mean_anomaly_deg),
                 ] {
                     let rel = abs(fit - want) / abs(want);
                     assert!(rel <= tol, "O{} {name}: {rel:e}", case + 1);
@@ -11763,8 +11861,10 @@ mod tests {
             opts.metadata = metadata_of(&tle.gp);
             let result = fit_gp(&[obs], &opts).expect("fits");
             let mut fitted = result.sgp4;
-            fitted.gp.first_derivative_of_mean_motion = tle.gp.first_derivative_of_mean_motion;
-            fitted.gp.second_derivative_of_mean_motion = tle.gp.second_derivative_of_mean_motion;
+            fitted.gp.first_derivative_of_mean_motion_rev_per_day2 =
+                tle.gp.first_derivative_of_mean_motion_rev_per_day2;
+            fitted.gp.second_derivative_of_mean_motion_rev_per_day3 =
+                tle.gp.second_derivative_of_mean_motion_rev_per_day3;
             let text = crate::gp::to_tle_string(&[fitted]).expect("writes");
             let want = crate::gp::to_tle_string(&[tle]).expect("writes");
             assert_eq!(text, want, "O{}", case + 1);
@@ -11812,8 +11912,8 @@ mod tests {
             initial.revolution_number_at_epoch
         );
         assert_eq!(
-            gp.first_derivative_of_mean_motion,
-            initial.first_derivative_of_mean_motion
+            gp.first_derivative_of_mean_motion_rev_per_day2,
+            initial.first_derivative_of_mean_motion_rev_per_day2
         );
         assert_eq!(gp.ephemeris_type, 0);
         assert_eq!(gp.tle_checksum_valid, None);
@@ -11838,7 +11938,7 @@ mod tests {
         assert_eq!(gp.international_designator, "");
         assert_eq!(gp.element_set_number, 0);
         assert_eq!(gp.revolution_number_at_epoch, 0);
-        assert_eq!(gp.first_derivative_of_mean_motion, 0.0);
+        assert_eq!(gp.first_derivative_of_mean_motion_rev_per_day2, 0.0);
     }
 
     /// The rev number follows the ascending-node passages to the fit epoch
@@ -11855,8 +11955,11 @@ mod tests {
     fn test_fit_rev_number() {
         let (tle, _) = tle_state(2, 0.0);
         let rev0 = tle.gp.revolution_number_at_epoch;
-        let period = MINUTES_PER_DAY / tle.gp.mean_motion;
-        let u0 = rem_euclid(tle.gp.argument_of_perigee + tle.gp.mean_anomaly, 360.0);
+        let period = MINUTES_PER_DAY / tle.gp.mean_motion_rev_per_day;
+        let u0 = rem_euclid(
+            tle.gp.argument_of_perigee_deg + tle.gp.mean_anomaly_deg,
+            360.0,
+        );
         let to_node = (360.0 - u0) / 360.0 * period;
         for (minutes, want) in [
             (period, rev0 + 1),
@@ -11904,7 +12007,7 @@ mod tests {
     fn test_fit_stale_guess() {
         let t = truth(2);
         let mut burned = t.gp.clone();
-        burned.mean_motion += 0.5;
+        burned.mean_motion_rev_per_day += 0.5;
         let after = init_sgp4(&burned, None).expect("initializes");
         let obs = observe_every(&after, TRUTH_DAY, 30.0, 145, true);
         let mut opts = epoch_opts(TRUTH_DAY);
@@ -11912,24 +12015,24 @@ mod tests {
         match fit_gp(&obs, &opts) {
             Err(FitError::NotConverged(result)) => {
                 assert!(
-                    result.rms_position.expect("positions") > 100.0,
+                    result.rms_position_km.expect("positions") > 100.0,
                     "{}",
-                    result.rms_position.expect("positions")
+                    result.rms_position_km.expect("positions")
                 );
                 assert!(result.variance_factor.expect("dof") > 1e3);
             }
             Ok(result) => panic!(
                 "converged, RMS {} km",
-                result.rms_position.expect("positions")
+                result.rms_position_km.expect("positions")
             ),
             Err(err) => panic!("{err:?}"),
         }
         opts.initial_guess = None;
         let result = fit_gp(&obs, &opts).expect("fits from the data");
         assert!(
-            result.rms_position.expect("positions") < 1e-6,
+            result.rms_position_km.expect("positions") < 1e-6,
             "{}",
-            result.rms_position.expect("positions")
+            result.rms_position_km.expect("positions")
         );
     }
 
@@ -11955,7 +12058,7 @@ mod tests {
         }
         let moved = 40;
         let state = sgp4_prop_datetime(&t, &obs[moved].datetime).expect("propagates");
-        let radial = unit(&state.position);
+        let radial = unit(&state.position_km);
         glitch_position(&mut obs[moved], radial);
         let opts = FitOptions {
             outlier_cutoff: None,
@@ -11968,34 +12071,42 @@ mod tests {
             let fitted = sgp4_prop_datetime(&result.sgp4, &o.datetime).expect("propagates");
             match o.measurement {
                 FitMeasurement::State {
-                    position, velocity, ..
+                    position_km: position,
+                    velocity_km_per_s: velocity,
+                    ..
                 } => {
-                    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
-                    let dv: [f64; 3] = core::array::from_fn(|k| velocity[k] - fitted.velocity[k]);
-                    assert_eq!(res.position, Some(dr));
-                    assert_eq!(res.velocity, Some(dv));
+                    let dr: [f64; 3] =
+                        core::array::from_fn(|k| position[k] - fitted.position_km[k]);
+                    let dv: [f64; 3] =
+                        core::array::from_fn(|k| velocity[k] - fitted.velocity_km_per_s[k]);
+                    assert_eq!(res.position_km, Some(dr));
+                    assert_eq!(res.velocity_km_per_s, Some(dv));
                     sum_v += dot(&dv, &dv);
                     count_v += 1;
                 }
-                FitMeasurement::Position { position, .. } => {
-                    let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
-                    assert_eq!(res.position, Some(dr));
-                    assert_eq!(res.velocity, None);
-                    assert_eq!(res.velocity_ric, None);
+                FitMeasurement::Position {
+                    position_km: position,
+                    ..
+                } => {
+                    let dr: [f64; 3] =
+                        core::array::from_fn(|k| position[k] - fitted.position_km[k]);
+                    assert_eq!(res.position_km, Some(dr));
+                    assert_eq!(res.velocity_km_per_s, None);
+                    assert_eq!(res.velocity_ric_km_per_s, None);
                 }
             }
-            let position = res.position.expect("position");
-            let position_ric = res.position_ric.expect("position");
+            let position = res.position_km.expect("position");
+            let position_ric = res.position_ric_km.expect("position");
             sum_r += dot(&position, &position);
             assert!(abs(norm(&position_ric) - norm(&position)) < 1e-12);
         }
-        let ric = result.residuals[moved].position_ric.expect("position");
+        let ric = result.residuals[moved].position_ric_km.expect("position");
         assert!(abs(ric[0] - 1.0) < 0.05, "{ric:?}");
         assert!(abs(ric[1]) < 0.05 && abs(ric[2]) < 0.05, "{ric:?}");
         let rms_r = sqrt(sum_r / obs.len() as f64);
         let rms_v = sqrt(sum_v / count_v as f64);
-        assert!(abs(result.rms_position.expect("positions") - rms_r) <= 1e-14 * rms_r);
-        assert!(abs(result.rms_velocity.expect("states") - rms_v) <= 1e-14 * rms_v);
+        assert!(abs(result.rms_position_km.expect("positions") - rms_r) <= 1e-14 * rms_r);
+        assert!(abs(result.rms_velocity_km_per_s.expect("states") - rms_v) <= 1e-14 * rms_v);
         assert!(result.rejected.is_empty());
     }
 
@@ -12012,7 +12123,7 @@ mod tests {
         let t = truth(2);
         let obs = observe_every(&t, TRUTH_DAY, 30.0, 49, true);
         let mut start = t.gp.clone();
-        start.mean_motion += 0.05;
+        start.mean_motion_rev_per_day += 0.05;
         let opts = FitOptions {
             initial_guess: Some(start),
             max_iterations: 1,
@@ -12031,13 +12142,17 @@ mod tests {
         }
         for (o, res) in obs.iter().zip(&result.residuals) {
             let fitted = sgp4_prop_datetime(&result.sgp4, &o.datetime).expect("propagates");
-            let FitMeasurement::State { position, .. } = o.measurement else {
+            let FitMeasurement::State {
+                position_km: position,
+                ..
+            } = o.measurement
+            else {
                 panic!("states only");
             };
-            let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position[k]);
-            assert_eq!(res.position, Some(dr));
+            let dr: [f64; 3] = core::array::from_fn(|k| position[k] - fitted.position_km[k]);
+            assert_eq!(res.position_km, Some(dr));
         }
-        assert!(result.rms_position.expect("positions") > 1.0);
+        assert!(result.rms_position_km.expect("positions") > 1.0);
     }
 
     /// The edge cases of the observation count
@@ -12104,9 +12219,9 @@ mod tests {
         let clean = observe_every(&t, TRUTH_DAY, 1.0, 11, false);
         let result = fit_gp(&clean, &FitOptions::default()).expect("noise-free pass");
         assert!(
-            result.rms_position.expect("positions") < 1e-6,
+            result.rms_position_km.expect("positions") < 1e-6,
             "{}",
-            result.rms_position.expect("positions")
+            result.rms_position_km.expect("positions")
         );
         let mut noisy = clean.clone();
         let mut rng = 7;
@@ -12118,9 +12233,9 @@ mod tests {
         }
         let result = fit_gp(&noisy, &FitOptions::default()).expect("noisy pass");
         assert!(
-            result.rms_position.expect("positions") < 0.3,
+            result.rms_position_km.expect("positions") < 0.3,
             "{}",
-            result.rms_position.expect("positions")
+            result.rms_position_km.expect("positions")
         );
     }
 
@@ -12232,7 +12347,7 @@ mod tests {
         );
 
         let geo = truth(1);
-        let n_geo = rad_per_min(geo.gp.mean_motion);
+        let n_geo = rad_per_min(geo.gp.mean_motion_rev_per_day);
         for days in [0.25, 1.0] {
             for sigma in [0.0, 1.0] {
                 let count = (days * 48.0) as usize + 1;
@@ -12271,9 +12386,9 @@ mod tests {
             let obs = observe(&t, source, true);
             let result = fit_gp(&[obs], &epoch_opts(TRUTH_DAY)).expect("fits");
             assert!(
-                result.rms_position.expect("positions") < 1e-6,
+                result.rms_position_km.expect("positions") < 1e-6,
                 "{}",
-                result.rms_position.expect("positions")
+                result.rms_position_km.expect("positions")
             );
             assert_eq!(result.variance_factor, None);
         }
@@ -12318,12 +12433,12 @@ mod tests {
             let result = fit_gp(&obs, &opts).expect(name);
             assert!(result.rejected.is_empty(), "{name}: {:?}", result.rejected);
             assert!(
-                result.rms_position.expect("positions") < 1e-6,
+                result.rms_position_km.expect("positions") < 1e-6,
                 "{name}: {}",
-                result.rms_position.expect("positions")
+                result.rms_position_km.expect("positions")
             );
             for (k, res) in result.residuals.iter().enumerate() {
-                assert_eq!(res.velocity.is_some(), is_state(k), "{name}");
+                assert_eq!(res.velocity_km_per_s.is_some(), is_state(k), "{name}");
             }
             match &reference {
                 None => reference = Some(result.sgp4),
@@ -12380,8 +12495,8 @@ mod tests {
         for o in noisy_v.iter_mut() {
             if let FitMeasurement::State { noise, .. } = &mut o.measurement {
                 *noise = Some(FitStateNoise::Sigmas {
-                    position: 0.0,
-                    velocity: 1e6,
+                    position_km: 0.0,
+                    velocity_km_per_s: 1e6,
                 });
             }
         }
@@ -12449,8 +12564,8 @@ mod tests {
         let sigmas = with_noise(&states, &|m| {
             if let FitMeasurement::State { noise, .. } = m {
                 *noise = Some(FitStateNoise::Sigmas {
-                    position: 0.01,
-                    velocity: 1e-5,
+                    position_km: 0.01,
+                    velocity_km_per_s: 1e-5,
                 });
             }
         });
@@ -12466,22 +12581,25 @@ mod tests {
         let zero = with_noise(&states, &|m| {
             if let FitMeasurement::State { noise, .. } = m {
                 *noise = Some(FitStateNoise::Sigmas {
-                    position: 0.0,
-                    velocity: 0.0,
+                    position_km: 0.0,
+                    velocity_km_per_s: 0.0,
                 });
             }
         });
         let none = fit_gp(&states, &opts).expect("fits");
         assert_eq!(zero.covariance, none.covariance);
-        assert_eq!(zero.sgp4.gp.mean_motion, none.sgp4.gp.mean_motion);
+        assert_eq!(
+            zero.sgp4.gp.mean_motion_rev_per_day,
+            none.sgp4.gp.mean_motion_rev_per_day
+        );
         assert_eq!(zero.residuals, none.residuals);
 
         // RIC sigmas rotated into TEME at each position, and a singular one
         let mut rotated = positions.clone();
         for o in rotated.iter_mut() {
             let state = sgp4_prop_datetime(&t, &o.datetime).expect("propagates");
-            let r = unit(&state.position);
-            let c = unit(&cross(&state.position, &state.velocity));
+            let r = unit(&state.position_km);
+            let c = unit(&cross(&state.position_km, &state.velocity_km_per_s));
             let i = cross(&c, &r);
             let axes = [r, i, c];
             let sig2 = [0.01, 1.0, 0.04];
@@ -12499,9 +12617,9 @@ mod tests {
             }
         });
         assert!(
-            singular.rms_position.expect("positions") < 1e-6,
+            singular.rms_position_km.expect("positions") < 1e-6,
             "{}",
-            singular.rms_position.expect("positions")
+            singular.rms_position_km.expect("positions")
         );
     }
 
@@ -12524,7 +12642,10 @@ mod tests {
             let mut out = states.clone();
             for o in out.iter_mut() {
                 if let FitMeasurement::State { noise, .. } = &mut o.measurement {
-                    *noise = Some(FitStateNoise::Sigmas { position, velocity });
+                    *noise = Some(FitStateNoise::Sigmas {
+                        position_km: position,
+                        velocity_km_per_s: velocity,
+                    });
                 }
             }
             out
@@ -12591,7 +12712,10 @@ mod tests {
     /// * If the observation is a position
     fn glitch_velocity(obs: &mut FitObservation, dv: [f64; 3]) {
         match &mut obs.measurement {
-            FitMeasurement::State { velocity, .. } => {
+            FitMeasurement::State {
+                velocity_km_per_s: velocity,
+                ..
+            } => {
                 for k in 0..3 {
                     velocity[k] += dv[k];
                 }
@@ -12662,7 +12786,11 @@ mod tests {
         let t = truth(2);
         let mut opts = iss_opts(&t);
         let mut obs = noisy_states(&t, 8);
-        if let FitMeasurement::State { position, .. } = &mut obs[70].measurement {
+        if let FitMeasurement::State {
+            position_km: position,
+            ..
+        } = &mut obs[70].measurement
+        {
             for p in position.iter_mut() {
                 *p *= 1000.0;
             }
@@ -12701,7 +12829,7 @@ mod tests {
         let mut obs = alloc::vec![observe(&t, TRUTH_DAY - 8.0, true)];
         obs.extend(observe_every(&t, TRUTH_DAY - 1.0 / 24.0, 5.0, 13, true));
         let mut stale = t.gp.clone();
-        stale.mean_motion += 0.001;
+        stale.mean_motion_rev_per_day += 0.001;
         let opts = FitOptions {
             initial_guess: Some(stale),
             ..epoch_opts(TRUTH_DAY)
@@ -12711,9 +12839,9 @@ mod tests {
         let result = fit_gp(&obs, &opts).expect("fits");
         assert!(result.rejected.is_empty(), "{:?}", result.rejected);
         assert!(
-            result.rms_position.expect("positions") < 1e-6,
+            result.rms_position_km.expect("positions") < 1e-6,
             "{}",
-            result.rms_position.expect("positions")
+            result.rms_position_km.expect("positions")
         );
     }
 
@@ -12778,8 +12906,8 @@ mod tests {
             add_noise(o, 0.05, 5e-5, &mut rng);
             if let FitMeasurement::State { noise, .. } = &mut o.measurement {
                 *noise = Some(FitStateNoise::Sigmas {
-                    position: 0.05,
-                    velocity: 5e-5,
+                    position_km: 0.05,
+                    velocity_km_per_s: 5e-5,
                 });
             }
         }
@@ -12808,7 +12936,7 @@ mod tests {
     #[test]
     fn test_outliers_noise_scale() {
         let t = truth(2);
-        let n = rad_per_min(t.gp.mean_motion);
+        let n = rad_per_min(t.gp.mean_motion_rev_per_day);
         for scale in [0.01, 1.0, 100.0] {
             let sigma = scale * MODEL_ERROR_SIGMA;
             let mut rng = 31;
@@ -12830,7 +12958,7 @@ mod tests {
     /// A state with a good position and a bad velocity is rejected
     ///
     /// Noise-free ISS states over a day, one with 100 m/s added to its
-    /// velocity: it is rejected, and its position fits to well under 1 mm.
+    /// velocity_km_per_s: it is rejected, and its position fits to well under 1 mm.
     /// From a fit without it, the first pass keeps it out with no refit: only
     /// the velocity floor flags it there.
     ///
@@ -12844,9 +12972,9 @@ mod tests {
         let result = fit_gp(&obs, &iss_opts(&t)).expect("fits");
         assert_eq!(result.rejected, [50]);
         let residual = &result.residuals[50];
-        let position = residual.position.expect("position");
+        let position = residual.position_km.expect("position");
         assert!(norm(&position) < 1e-6, "{position:?}");
-        let dv = norm(&residual.velocity.expect("a state"));
+        let dv = norm(&residual.velocity_km_per_s.expect("a state"));
         assert!(abs(dv - 0.1) < 1e-6, "{dv}");
 
         let setup = lm_setup(&obs, &iss_opts(&t));
@@ -12876,16 +13004,20 @@ mod tests {
     #[test]
     fn test_outliers_normalization() {
         let t = truth(2);
-        let n = rad_per_min(t.gp.mean_motion);
+        let n = rad_per_min(t.gp.mean_motion_rev_per_day);
         let sigma_v = n / SECONDS_PER_MINUTE * MODEL_ERROR_SIGMA;
         let mut obs = noisy_states(&t, 9);
         for o in obs.iter_mut().skip(1).step_by(2) {
-            if let FitMeasurement::State { position, .. } = o.measurement {
+            if let FitMeasurement::State {
+                position_km: position,
+                ..
+            } = o.measurement
+            {
                 *o = new_fit_observation(
                     o.datetime,
                     FitMeasurement::Position {
                         frame: CoordinateFrame::TEME,
-                        position,
+                        position_km: position,
                         noise: None,
                     },
                 );
@@ -13144,7 +13276,9 @@ mod tests {
         };
         let result = fit_gp(&obs, &off).expect("fits");
         assert!(result.rejected.is_empty());
-        assert!(result.rms_position.expect("positions") > on.rms_position.expect("positions"));
+        assert!(
+            result.rms_position_km.expect("positions") > on.rms_position_km.expect("positions")
+        );
     }
 
     /// The pre-screen is never stricter than the cutoff
@@ -13269,14 +13403,14 @@ mod tests {
                 let measurement = if with_velocity {
                     FitMeasurement::State {
                         frame: CoordinateFrame::TEME,
-                        position,
-                        velocity: [s[3], s[4], s[5]],
+                        position_km: position,
+                        velocity_km_per_s: [s[3], s[4], s[5]],
                         noise: None,
                     }
                 } else {
                     FitMeasurement::Position {
                         frame: CoordinateFrame::TEME,
-                        position,
+                        position_km: position,
                         noise: None,
                     }
                 };
@@ -13319,9 +13453,9 @@ mod tests {
                     result.iterations
                 );
                 assert!(
-                    result.rms_position.expect("positions") < bound,
+                    result.rms_position_km.expect("positions") < bound,
                     "{name} {days} d: {}",
-                    result.rms_position.expect("positions")
+                    result.rms_position_km.expect("positions")
                 );
                 let factor = result.variance_factor.expect("dof");
                 assert!(factor < 1.0, "{name} {days} d: {factor}");
@@ -13379,7 +13513,7 @@ mod tests {
                 .map(|(datetime, s)| {
                     let p = sgp4_prop_datetime(&result.sgp4, datetime)
                         .expect("propagates")
-                        .position;
+                        .position_km;
                     (0..3).map(|k| (p[k] - s[k]) * (p[k] - s[k])).sum::<f64>()
                 })
                 .sum();
@@ -13421,7 +13555,7 @@ mod tests {
     /// Each fixture over 1 and 3 days with its velocities dropped: the fit
     /// starts from Gibbs/Herrick-Gibbs triples, converges with default
     /// options, rejects nothing, and its positions along the arc stay within
-    /// the full-state fit's `rms_position` of that fit's.
+    /// the full-state fit's `rms_position_km` of that fit's.
     ///
     /// # Panics
     /// * If a position-only fit fails or strays from the full-state fit
@@ -13438,7 +13572,7 @@ mod tests {
                     Err(err) => panic!("{name} {days} d: {err:?}"),
                 };
                 assert!(result.rejected.is_empty(), "{name} {days} d");
-                assert!(result.rms_velocity.is_none(), "{name} {days} d");
+                assert!(result.rms_velocity_km_per_s.is_none(), "{name} {days} d");
                 assert!(
                     result.iterations <= 10,
                     "{name} {days} d: {}",
@@ -13449,9 +13583,9 @@ mod tests {
                     .map(|o| distance(&result.sgp4, &full.sgp4, &o.datetime))
                     .fold(0.0, f64::max);
                 assert!(
-                    apart < full.rms_position.expect("positions"),
+                    apart < full.rms_position_km.expect("positions"),
                     "{name} {days} d: {apart} vs {}",
-                    full.rms_position.expect("positions")
+                    full.rms_position_km.expect("positions")
                 );
             }
         }
@@ -13597,7 +13731,7 @@ mod tests {
     /// * `obs` - 145 states every 30 minutes around the epoch, with noise of
     ///   exactly the model error
     fn noisy_states(t: &Sgp4, seed: u64) -> Vec<FitObservation> {
-        let n = rad_per_min(t.gp.mean_motion);
+        let n = rad_per_min(t.gp.mean_motion_rev_per_day);
         let mut rng = 1000 + seed;
         let mut obs = observe_every(t, TRUTH_DAY - 1.5, 30.0, 145, true);
         for o in obs.iter_mut() {
@@ -13664,7 +13798,7 @@ mod tests {
     #[test]
     fn test_fit_two_sensors() {
         let t = truth(2);
-        let n = rad_per_min(t.gp.mean_motion);
+        let n = rad_per_min(t.gp.mean_motion_rev_per_day);
         let opts = FitOptions {
             bstar_prior_center: Some(t.gp.bstar),
             ..epoch_opts(TRUTH_DAY)
@@ -13694,8 +13828,8 @@ mod tests {
             for o in gps.iter_mut() {
                 if let FitMeasurement::State { noise, .. } = &mut o.measurement {
                     *noise = Some(FitStateNoise::Sigmas {
-                        position: 0.01,
-                        velocity: 1e-5,
+                        position_km: 0.01,
+                        velocity_km_per_s: 1e-5,
                     });
                 }
             }
@@ -13779,7 +13913,7 @@ mod tests {
         let count = (days * MINUTES_PER_DAY / step) as usize + 1;
         let mut obs = observe_every(t, TRUTH_DAY - days / 2.0, step, count, with_velocity);
         if sigma > 0.0 {
-            let n = rad_per_min(t.gp.mean_motion);
+            let n = rad_per_min(t.gp.mean_motion_rev_per_day);
             let mut rng = 900 + seed;
             for o in obs.iter_mut() {
                 add_noise(o, sigma, n / SECONDS_PER_MINUTE * sigma, &mut rng);

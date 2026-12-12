@@ -57,7 +57,7 @@ fn main() {
     // Print the result in TEME coordinates
     println!(
         "{}\nr_TEME = {:.3?} km\nv_TEME = {:.3?} km/s",
-        tle_sgp4s_from_file[0].gp.common_name, state.position, state.velocity
+        tle_sgp4s_from_file[0].gp.common_name, state.position_km, state.velocity_km_per_s
     );
 }
 

@@ -80,7 +80,7 @@ fn main() {
     // Print the result in TEME coordinates
     println!(
         "{}\nr_TEME = {:.3?} km\nv_TEME = {:.3?} km/s",
-        omm_kvn_sgp4s[0].gp.common_name, state.position, state.velocity
+        omm_kvn_sgp4s[0].gp.common_name, state.position_km, state.velocity_km_per_s
     );
 }
 

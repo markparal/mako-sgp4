@@ -49,11 +49,11 @@ fn main() {
         let state = sgp4_prop_delta(truth, minutes).unwrap();
         let measurement = FitMeasurement::State {
             frame: CoordinateFrame::TEME,
-            position: state.position,
-            velocity: state.velocity,
+            position_km: state.position_km,
+            velocity_km_per_s: state.velocity_km_per_s,
             noise: Some(FitStateNoise::Sigmas {
-                position: 0.010,
-                velocity: 1e-5,
+                position_km: 0.010,
+                velocity_km_per_s: 1e-5,
             }),
         };
         observations.push(new_fit_observation(datetime, measurement));
@@ -69,7 +69,7 @@ fn main() {
     // The residual RMS is the measure to trust, not the covariance
     println!(
         "RMS {:.3} m, {} Jacobian builds, {} rejected",
-        result.rms_position.unwrap() * 1000.0,
+        result.rms_position_km.unwrap() * 1000.0,
         result.iterations,
         result.rejected.len()
     );
@@ -83,7 +83,7 @@ fn main() {
     let fitted = sgp4_prop_delta(&result.sgp4, 1440.0).unwrap();
     let original = sgp4_prop_delta(truth, 3.0 * 1440.0).unwrap();
     let miss: f64 = (0..3)
-        .map(|i| (fitted.position[i] - original.position[i]).powi(2))
+        .map(|i| (fitted.position_km[i] - original.position_km[i]).powi(2))
         .sum::<f64>()
         .sqrt();
     println!("Position difference one day ahead: {:.3} m", miss * 1000.0);
