@@ -23,7 +23,7 @@ The GP fit is tested on synthetic data and on three days of real precise ephemer
 
 ## Documentation
 
-The full API is on [docs.rs](https://docs.rs/mako-sgp4). The crate requires Rust 1.88 or newer (`edition = "2024"`). The [math specification](docs/mathspec.md) documents every equation the crate implements, with references to the source code, and the [style guide](docs/styleguide.md) covers contribution conventions.
+The full API is on [docs.rs](https://docs.rs/mako-sgp4). The crate requires Rust 1.88 or newer (`edition = "2024"`). The [math specification](docs/mathspec.md) documents every equation the crate implements, with references to the source code, the [style guide](docs/styleguide.md) covers contribution conventions, and the [changelog](CHANGELOG.md) records release history.
 
 ```bash
 # Unit tests, doctests, and default features (XML / JSON / CSV)
@@ -88,12 +88,15 @@ use mako_sgp4::{
 // `states` holds (UTC datetime, TEME position [km], TEME velocity [km/s]) tuples
 let observations: Vec<_> = states
     .iter()
-    .map(|&(datetime, position, velocity)| {
+    .map(|&(datetime, position_km, velocity_km_per_s)| {
         let measurement = FitMeasurement::State {
             frame: CoordinateFrame::TEME,
-            position,
-            velocity,
-            noise: Some(FitStateNoise::Sigmas { position: 0.010, velocity: 1e-5 }),
+            position_km,
+            velocity_km_per_s,
+            noise: Some(FitStateNoise::Sigmas {
+                position_km: 0.010,
+                velocity_km_per_s: 1e-5,
+            }),
         };
         new_fit_observation(datetime, measurement)
     })
@@ -172,8 +175,8 @@ See the [wasm README](wasm/README.md) for setup and the full API.
 
 ## References
 - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
-- [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
-- [Fundamentals of Astrodynamics Github Repository by Vallado et al](https://github.com/CelesTrak/fundamentals-of-astrodynamics?tab=readme-ov-file)
+- [Fundamentals of Astrodynamics and Applications by Vallado](https://celestrak.org/software/vallado-sw.php)
+- [Fundamentals of Astrodynamics GitHub Repository by Vallado](https://github.com/CelesTrak/fundamentals-of-astrodynamics?tab=readme-ov-file)
 - [History of Analytical Orbit Modeling in the U.S. Space Surveillance System by Hoots et al](https://arc.aiaa.org/doi/abs/10.2514/1.9161?journalCode=jgcd)
 - [Space-Track](https://www.space-track.org/auth/login)
 - [Celestrak](https://celestrak.org/)
