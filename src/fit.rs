@@ -5734,8 +5734,8 @@ fn certify_at_floor(
 /// Certificate of an optimum at SGP4's eccentricity floor
 ///
 /// Inside the floor disk the linearization can't follow the cost, so the
-/// step test can't certify a point there; this certifies it directly, in
-/// rounds. A round from a point inside the disk:
+/// step test can't certify a point there; this certifies it directly, in up to
+/// [`FLOOR_ROUNDS`] rounds. Each round from a point inside the disk:
 /// 1. Holds (a_f, a_g) and fits the other five unknowns
 ///    ([`held_eccentricity_run`]); they must pass the step test.
 /// 2. Searches inside the disk for a lower point ([`disk_search`]); a
@@ -5745,19 +5745,16 @@ fn certify_at_floor(
 ///    [`FLOOR_PROBE_RADII`], the other five refit with (a_f, a_g) held.
 /// 4. If no probe's cost is below the search's result by more than the step
 ///    test's threshold ([`step_threshold`]), that result is certified,
-///    provided at least one probe had a finite cost. Otherwise the next
-///    round starts from the lowest probe.
-///
-/// A round from a point outside the disk runs Levenberg-Marquardt from it;
-/// its result is certified if it converges, goes to the next round if it
-/// stalls inside the disk, and fails the certificate otherwise. At most
-/// [`FLOOR_ROUNDS`] rounds are run.
+///    provided at least one probe had a finite cost. Otherwise the fit
+///    continues with Levenberg-Marquardt from the lowest probe: a run that
+///    converges is certified, one that stalls inside the disk starts another
+///    round, and anything else fails the certificate.
 ///
 /// # Arguments
 /// * `problem` - The fixed data of the fit, holding the stalled run's
 ///   branches
 /// * `kept` - Input indices of the observations in the fit
-/// * `x0` - The stalled point
+/// * `x0` - The stalled point, inside [`FLOOR_DISK`]
 /// * `opts` - The fit options
 ///
 /// # Returns
@@ -5774,18 +5771,6 @@ fn floor_certificate(
     let mut x = *x0;
     let mut builds = 0;
     for _ in 0..FLOOR_ROUNDS {
-        if eccentricity(&x) > FLOOR_DISK {
-            let run = levenberg_marquardt(problem, kept, &x, opts);
-            builds += run.iterations;
-            if run.status == LmStatus::Converged {
-                return (Some(run), builds);
-            }
-            if !run.cost.is_finite() || eccentricity(&run.x) > FLOOR_DISK {
-                return (None, builds);
-            }
-            x = run.x;
-            continue;
-        }
         let held = held_eccentricity_run(problem, kept, &x, opts);
         builds += held.iterations;
         if held.status != LmStatus::Converged {
@@ -5816,11 +5801,18 @@ fn floor_certificate(
         }
         // With no probe evaluated, as when every ring crosses a branch edge,
         // nothing outside the disk was compared
-        match better {
-            None if !evaluated => return (None, builds),
-            None => return (Some(held), builds),
-            Some(probe) => x = probe.x,
+        let Some(probe) = better else {
+            return (evaluated.then_some(held), builds);
+        };
+        let run = levenberg_marquardt(problem, kept, &probe.x, opts);
+        builds += run.iterations;
+        if run.status == LmStatus::Converged {
+            return (Some(run), builds);
         }
+        if !run.cost.is_finite() || eccentricity(&run.x) > FLOOR_DISK {
+            return (None, builds);
+        }
+        x = run.x;
     }
     (None, builds)
 }
