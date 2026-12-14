@@ -9906,13 +9906,10 @@ mod tests {
         let lin = linearize(&mut a, &b);
 
         // Column norms, with 1 for the zero column
-        for k in 0..UNKNOWNS {
+        for (k, &scale) in lin.scale.iter().enumerate() {
             let norm = sqrt(sum_of_squares(&data_column_all(&original, k)));
             let expected = if k == 4 { 1.0 } else { norm };
-            assert!(
-                abs(lin.scale[k] - expected) <= 1e-15 * expected,
-                "scale {k}"
-            );
+            assert!(abs(scale - expected) <= 1e-15 * expected, "scale {k}");
         }
         assert!(lin.svd.sigma.iter().all(|s| s.is_finite()));
         assert_eq!(lin.svd.sigma[UNKNOWNS - 1], 0.0);
