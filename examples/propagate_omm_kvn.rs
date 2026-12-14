@@ -74,19 +74,13 @@ fn main() {
         timezone: Timezone::UTC,
     };
 
-    // Propagate the OMM-KVN propagator to the epoch time. Returns a StateVector struct
+    // Propagate the OMM-KVN propagator to the desired datetime. Returns a StateVector struct
     let state = sgp4_prop_datetime(&omm_kvn_sgp4s[0], &desired_datetime).unwrap();
 
     // Print the result in TEME coordinates
     println!(
-        "{}\nr_TEME = [{:.3}, {:.3}, {:.3}] km\nv_TEME = [{:.3}, {:.3}, {:.3}] km/s",
-        omm_kvn_sgp4s[0].gp.common_name,
-        state.r_x,
-        state.r_y,
-        state.r_z,
-        state.v_x,
-        state.v_y,
-        state.v_z
+        "{}\nr_TEME = {:.3?} km\nv_TEME = {:.3?} km/s",
+        omm_kvn_sgp4s[0].gp.common_name, state.position_km, state.velocity_km_per_s
     );
 }
 

@@ -6,10 +6,17 @@
 // ------------------
 // External Libraries
 // ------------------
+use core::fmt;
+#[cfg(feature = "std")]
 use std::fs;
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 #[cfg(any(feature = "xml", feature = "json", feature = "csv"))]
-use std::collections::HashMap;
+use alloc::collections::BTreeMap;
 
 #[cfg(feature = "xml")]
 use roxmltree::{Document, Node};
@@ -23,8 +30,12 @@ use csv::{ReaderBuilder, WriterBuilder};
 // ------------------
 // Internal Libraries
 // ------------------
+use crate::math::{abs, floor, log10, powi, round};
 use crate::sgp4::{Sgp4, Sgp4Error, init_sgp4};
-use crate::time::{DateTime, Timezone, dayofyr2utc, validate_datetime};
+use crate::time::{
+    DateTime, TLE_TICK_MICROS, Timezone, dayofyr2utc, days_in_month, round_to_microseconds,
+    round_to_tle_epoch, validate_datetime,
+};
 
 // -------
 // Structs
@@ -49,12 +60,12 @@ use crate::time::{DateTime, Timezone, dayofyr2utc, validate_datetime};
 ///
 /// assert_eq!(sgp4.gp.satellite_catalog_number, 25544);
 /// assert_eq!(sgp4.gp.common_name, "ISS (ZARYA)");
-/// assert!((sgp4.gp.inclination - 51.6416).abs() < 1e-4);
+/// assert!((sgp4.gp.inclination_deg - 51.6416).abs() < 1e-4);
 /// ```
 ///
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct GenPerturbElementSet {
     /// Common name of the satellite (e.g., "ISS (ZARYA)")
     pub common_name: String,
@@ -72,10 +83,10 @@ pub struct GenPerturbElementSet {
     pub epoch_datetime: DateTime,
 
     /// First time derivative of mean motion \[revs/day^2\]
-    pub first_derivative_of_mean_motion: f64,
+    pub first_derivative_of_mean_motion_rev_per_day2: f64,
 
     /// Second time derivative of mean motion \[revs/day^3\]
-    pub second_derivative_of_mean_motion: f64,
+    pub second_derivative_of_mean_motion_rev_per_day3: f64,
 
     /// B* drag term \[1/Earth radii\]
     pub bstar: f64,
@@ -87,22 +98,22 @@ pub struct GenPerturbElementSet {
     pub element_set_number: i32,
 
     /// Orbital inclination \[degrees\]
-    pub inclination: f64,
+    pub inclination_deg: f64,
 
     /// Right ascension of the ascending node (RAAN) \[degrees\]
-    pub right_ascension_of_ascending_node: f64,
+    pub right_ascension_of_ascending_node_deg: f64,
 
     /// Orbital eccentricity \[\]
     pub eccentricity: f64,
 
     /// Argument of perigee \[degrees\]
-    pub argument_of_perigee: f64,
+    pub argument_of_perigee_deg: f64,
 
     /// Mean anomaly \[degrees\]
-    pub mean_anomaly: f64,
+    pub mean_anomaly_deg: f64,
 
     /// Mean motion \[revs/day\]
-    pub mean_motion: f64,
+    pub mean_motion_rev_per_day: f64,
 
     /// Revolution number at epoch \[revs\]
     pub revolution_number_at_epoch: i64,
@@ -116,7 +127,8 @@ pub struct GenPerturbElementSet {
 // -----
 
 /// GP errors
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpError {
     /// TLE line 0 is invalid
     InvalidTleLine0,
@@ -133,25 +145,28 @@ pub enum GpError {
     /// TLE line 1 and line 2 have different NORAD catalog numbers
     MismatchedTleCatalog,
 
-    /// A TLE file could not be read
+    /// A file could not be read or written
     Io(String),
 
     /// TLE catalog number is negative or outside the Alpha-5 range
     InvalidTLECatalogNumber,
 
-    /// TLE epoch datetime is before 1957 or after 2056
+    /// TLE epoch datetime is before 1957, after 2056, or not a valid date and time
     InvalidTLEDateTime,
 
     /// A TLE data line is not 68 characters before the checksum
     InvalidTLELine,
 
-    /// TLE international designator launch number or piece exceeds 3 characters
+    /// TLE international designator year is not a number, launch number or piece exceeds 3 characters, or the designator is not printable ASCII
     InvalidTLEInternationalDesignator,
+
+    /// TLE name contains a character that is not printable ASCII
+    InvalidTLEName,
 
     /// An OMM field cannot be parsed as the requested type
     InvalidOmmField,
 
-    /// OMM EPOCH cannot be parsed as a UTC datetime
+    /// OMM EPOCH cannot be parsed or written as a valid UTC datetime
     InvalidOmmEpoch,
 
     /// OMM XML document cannot be parsed
@@ -163,6 +178,21 @@ pub enum GpError {
     /// OMM CSV cannot be parsed
     InvalidOmmCsv,
 
+    /// OMM JSON cannot be written
+    OmmJsonWrite,
+
+    /// OMM CSV cannot be written
+    OmmCsvWrite,
+
+    /// A floating-point GP field to be written is NaN or infinite
+    NonFiniteValue,
+
+    /// OMM OBJECT_NAME or OBJECT_ID contains a control character
+    InvalidOmmText,
+
+    /// Classification is not a printable ASCII character
+    InvalidClassification,
+
     /// SGP4 initialization failed
     Sgp4(Sgp4Error),
 }
@@ -170,6 +200,89 @@ pub enum GpError {
 // ------
 // Traits
 // ------
+
+/// Human-readable [`GpError`] messages
+///
+/// Messages start lowercase and have no trailing period, so they compose
+/// into longer messages. A wrapped [`Sgp4Error`] is available through
+/// [`core::error::Error::source`].
+///
+/// # Examples
+/// ```rust
+/// use mako_sgp4::gp::{GpError, from_tle_lines};
+///
+/// // GpError converts into Box<dyn Error> with `?`
+/// fn parse(line1: &str, line2: &str) -> Result<i32, Box<dyn std::error::Error>> {
+///     Ok(from_tle_lines(line1, line2, None)?.gp.satellite_catalog_number)
+/// }
+///
+/// // A short line 1 is rejected with a readable message
+/// let err = parse("1 25544U", "2 25544").unwrap_err();
+/// assert_eq!(err.to_string(), "TLE line 1 is invalid");
+/// assert_eq!(GpError::InvalidTleLine1.to_string(), "TLE line 1 is invalid");
+/// ```
+impl fmt::Display for GpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GpError::InvalidTleLine0 => f.write_str("TLE line 0 is invalid"),
+            GpError::InvalidTleLine1 => f.write_str("TLE line 1 is invalid"),
+            GpError::InvalidTleLine2 => f.write_str("TLE line 2 is invalid"),
+            GpError::InvalidTleEpoch => f.write_str("TLE epoch is invalid"),
+            GpError::MismatchedTleCatalog => {
+                f.write_str("TLE line 1 and line 2 have different NORAD catalog numbers")
+            }
+            GpError::Io(message) => write!(f, "a file could not be read or written: {message}"),
+            GpError::InvalidTLECatalogNumber => {
+                f.write_str("TLE catalog number is negative or outside the Alpha-5 range")
+            }
+            GpError::InvalidTLEDateTime => f.write_str(
+                "TLE epoch datetime is before 1957, after 2056, or not a valid date and time",
+            ),
+            GpError::InvalidTLELine => {
+                f.write_str("a TLE data line is not 68 characters before the checksum")
+            }
+            GpError::InvalidTLEInternationalDesignator => f.write_str(
+                "TLE international designator year is not a number, launch number or piece exceeds 3 characters, or the designator is not printable ASCII",
+            ),
+            GpError::InvalidTLEName => {
+                f.write_str("TLE name contains a character that is not printable ASCII")
+            }
+            GpError::InvalidOmmField => {
+                f.write_str("an OMM field cannot be parsed as the requested type")
+            }
+            GpError::InvalidOmmEpoch => {
+                f.write_str("OMM EPOCH cannot be parsed or written as a valid UTC datetime")
+            }
+            GpError::InvalidOmmXml => f.write_str("OMM XML document cannot be parsed"),
+            GpError::InvalidOmmJson => {
+                f.write_str("OMM JSON cannot be parsed or is not an object or array of objects")
+            }
+            GpError::InvalidOmmCsv => f.write_str("OMM CSV cannot be parsed"),
+            GpError::OmmJsonWrite => f.write_str("OMM JSON cannot be written"),
+            GpError::OmmCsvWrite => f.write_str("OMM CSV cannot be written"),
+            GpError::NonFiniteValue => {
+                f.write_str("a floating-point GP field to be written is NaN or infinite")
+            }
+            GpError::InvalidOmmText => {
+                f.write_str("OMM OBJECT_NAME or OBJECT_ID contains a control character")
+            }
+            GpError::InvalidClassification => {
+                f.write_str("classification is not a printable ASCII character")
+            }
+            GpError::Sgp4(_) => f.write_str("SGP4 initialization failed"),
+        }
+    }
+}
+
+/// [`GpError`] is a standard error, usable with `?` into `Box<dyn Error>`
+impl core::error::Error for GpError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            GpError::Sgp4(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Convert an OMM field value into a typed GP field
 ///
@@ -199,9 +312,20 @@ pub enum GpError {
 /// ```
 trait FromOmm: Sized {
     /// Default used when the OMM field is missing or empty
+    ///
+    /// # Returns
+    /// * `value` - The default value
     fn omm_default() -> Self;
 
     /// Parse a present, non-empty OMM field value
+    ///
+    /// # Arguments
+    /// * `field` - The OMM keyword, for the error
+    /// * `value` - The field's text
+    ///
+    /// # Returns
+    /// * `Ok(value)` - The parsed value
+    /// * `Err(GpError)` - If the text can't be parsed as this type
     fn from_omm(field: &str, value: &str) -> Result<Self, GpError>;
 }
 
@@ -231,10 +355,12 @@ impl FromOmm for f64 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        let normalized = value.replace(['D', 'd'], "E");
+        let normalized = strip_kvn_units(value).replace(['D', 'd'], "E");
         normalized
             .parse::<f64>()
-            .map_err(|_| GpError::InvalidOmmField)
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or(GpError::InvalidOmmField)
     }
 }
 
@@ -244,7 +370,9 @@ impl FromOmm for i32 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        value.parse::<i32>().map_err(|_| GpError::InvalidOmmField)
+        strip_kvn_units(value)
+            .parse::<i32>()
+            .map_err(|_| GpError::InvalidOmmField)
     }
 }
 
@@ -254,7 +382,9 @@ impl FromOmm for i64 {
     }
 
     fn from_omm(_field: &str, value: &str) -> Result<Self, GpError> {
-        value.parse::<i64>().map_err(|_| GpError::InvalidOmmField)
+        strip_kvn_units(value)
+            .parse::<i64>()
+            .map_err(|_| GpError::InvalidOmmField)
     }
 }
 
@@ -346,7 +476,6 @@ const OMM_CSV_HEADERS: [&str; 17] = [
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<Sgp4, GpError> {
-    // Create mutable General Perturbation Element Set struct
     let mut gp = GenPerturbElementSet::default();
 
     // Extract the common name of the satellite from line 0
@@ -392,72 +521,37 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     if intl_des.is_empty() {
         // Handle case where international designator is not present
         gp.international_designator = String::new();
-    } else if intl_des.len() < 2 {
-        return Err(GpError::InvalidTleLine1);
     } else {
         // Expand two-digit launch year and insert the COSPAR dash
-        let launch_year = tle_full_year(
-            intl_des[..2]
-                .parse::<i32>()
-                .map_err(|_| GpError::InvalidTleLine1)?,
-        );
-        gp.international_designator = format!("{}-{}", launch_year, &intl_des[2..]);
+        let launch_year = intl_des
+            .get(..2)
+            .and_then(parse_tle_digits)
+            .ok_or(GpError::InvalidTleLine1)?;
+        gp.international_designator = format!("{}-{}", tle_full_year(launch_year), &intl_des[2..]);
     }
 
     // Epoch year (last two numbers)
-    let yr_two_digit: i32 = line1[18..20]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    let yr_two_digit = parse_tle_digits(line1[18..20].trim()).ok_or(GpError::InvalidTleLine1)?;
     let epoch_year = tle_full_year(yr_two_digit);
 
     // Epoch day of year
-    let epoch_day: f64 = line1[20..32]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    let epoch_day = parse_tle_float(&line1[20..32]).ok_or(GpError::InvalidTleLine1)?;
 
     // Epoch UTC datetime
     gp.epoch_datetime = dayofyr2utc(epoch_year, epoch_day).map_err(|_| GpError::InvalidTleEpoch)?;
 
     // 1st derivative of mean motion [revs/day^2]
-    gp.first_derivative_of_mean_motion = line1[33..43]
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| GpError::InvalidTleLine1)?
-        * 2.0;
+    gp.first_derivative_of_mean_motion_rev_per_day2 = parse_tle_float(&line1[33..43])
+        .map(|v| v * 2.0)
+        .filter(|v| v.is_finite())
+        .ok_or(GpError::InvalidTleLine1)?;
 
     // 2nd derivative of mean motion [revs/days^3]
-    // Sign is a single column (space, +, or -) and must not be trimmed
-    let nddot_mantissa: f64 = if line1.as_bytes()[44] == b'-' {
-        format!("-0.{}", line1[45..50].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    } else {
-        format!("0.{}", line1[45..50].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    };
-    let nddot_exp: i32 = line1[50..52]
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
-    gp.second_derivative_of_mean_motion = nddot_mantissa * 10.0_f64.powi(nddot_exp) * 6.0;
+    gp.second_derivative_of_mean_motion_rev_per_day3 =
+        parse_tle_exp_field(&line1[44..52]).ok_or(GpError::InvalidTleLine1)? * 6.0;
 
     // B* [1/Earth Radii]
-    // Sign is a single column (space, +, or -) and must not be trimmed
-    let bstar_mantissa: f64 = if line1.as_bytes()[53] == b'-' {
-        format!("-0.{}", line1[54..59].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    } else {
-        format!("0.{}", line1[54..59].trim())
-            .parse()
-            .map_err(|_| GpError::InvalidTleLine1)?
-    };
-    let bstar_exp: i32 = line1[59..61]
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
-    gp.bstar = bstar_mantissa * 10.0_f64.powi(bstar_exp);
+    gp.bstar = parse_tle_exp_field(&line1[53..61]).ok_or(GpError::InvalidTleLine1)?;
 
     // Ephemeris type
     if line1[62..63].trim().is_empty() {
@@ -470,53 +564,33 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
     }
 
     // Element set number
-    gp.element_set_number = line1[64..68]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine1)?;
+    gp.element_set_number =
+        parse_tle_digits(line1[64..68].trim()).ok_or(GpError::InvalidTleLine1)?;
 
     // Inclination [degs]
-    gp.inclination = line2[8..16]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.inclination_deg = parse_tle_float(&line2[8..16]).ok_or(GpError::InvalidTleLine2)?;
 
     // Right ascension of ascending node [degs]
-    gp.right_ascension_of_ascending_node = line2[17..25]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.right_ascension_of_ascending_node_deg =
+        parse_tle_float(&line2[17..25]).ok_or(GpError::InvalidTleLine2)?;
 
-    // Eccentricity
-    gp.eccentricity = format!("0.{}", line2[26..33].trim())
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    // Eccentricity, with the decimal point assumed
+    gp.eccentricity = parse_tle_implied_decimal(&line2[26..33]).ok_or(GpError::InvalidTleLine2)?;
 
     // Argument of perigee [degs]
-    gp.argument_of_perigee = line2[34..42]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.argument_of_perigee_deg = parse_tle_float(&line2[34..42]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean anomaly [degs]
-    gp.mean_anomaly = line2[43..51]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.mean_anomaly_deg = parse_tle_float(&line2[43..51]).ok_or(GpError::InvalidTleLine2)?;
 
     // Mean motion [revs/day]
-    gp.mean_motion = line2[52..63]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.mean_motion_rev_per_day = parse_tle_float(&line2[52..63]).ok_or(GpError::InvalidTleLine2)?;
 
     // Revolution number at epoch
-    gp.revolution_number_at_epoch = line2[63..68]
-        .trim()
-        .parse()
-        .map_err(|_| GpError::InvalidTleLine2)?;
+    gp.revolution_number_at_epoch = parse_tle_digits(line2[63..68].trim())
+        .map(i64::from)
+        .ok_or(GpError::InvalidTleLine2)?;
 
-    // Initialize the SGP4 parameters
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
 
@@ -564,49 +638,31 @@ pub fn from_tle_lines(line1: &str, line2: &str, line0: Option<&str>) -> Result<S
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the string into lines, removing spaces
     let lines: Vec<&str> = tle_string
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
 
-    // Create the tles vector
     let mut sgp4s = Vec::new();
     let mut i = 0;
 
-    // Iterate through the lines building TLE structs when possible
     while i < lines.len() {
-        // Find TLEs within the string, either 2 or 3 line entries
-        if lines[i].starts_with('1') {
-            // This is likely a 2 line entry, check length
-            if i + 1 >= lines.len() {
-                break;
-            }
-            // Check that next line starts with '2'
-            if lines[i + 1].starts_with('2') {
-                let sgp4 = from_tle_lines(lines[i], lines[i + 1], None)?;
-                sgp4s.push(sgp4);
-                i += 2;
-            } else {
-                i += 1;
-            }
+        // A 2-line entry is a '1' line followed by a '2' line. Testing that pair
+        // first keeps a name such as 1KUNS-PF from being read as line 1
+        if i + 1 < lines.len() && lines[i].starts_with('1') && lines[i + 1].starts_with('2') {
+            sgp4s.push(from_tle_lines(lines[i], lines[i + 1], None)?);
+            i += 2;
+        } else if i + 2 < lines.len()
+            && lines[i + 1].starts_with('1')
+            && lines[i + 2].starts_with('2')
+        {
+            sgp4s.push(from_tle_lines(lines[i + 1], lines[i + 2], Some(lines[i]))?);
+            i += 3;
         } else {
-            // This is likely a 3 line entry, check length
-            if i + 2 >= lines.len() {
-                break;
-            }
-            // Check that next line 2 lines starts with '1' and '2'
-            if lines[i + 1].starts_with('1') && lines[i + 2].starts_with('2') {
-                let sgp4 = from_tle_lines(lines[i + 1], lines[i + 2], Some(lines[i]))?;
-                sgp4s.push(sgp4);
-                i += 3;
-            } else {
-                i += 1;
-            }
+            i += 1;
         }
     }
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -661,11 +717,10 @@ pub fn from_tle_string(tle_string: &str) -> Result<Vec<Sgp4>, GpError> {
 ///
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
+#[cfg(feature = "std")]
 pub fn from_tle_file(file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the TLE file
     let tle_string = fs::read_to_string(file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse tle string into a vector of SGP4 structs
     from_tle_string(&tle_string)
 }
 
@@ -683,10 +738,8 @@ pub fn from_tle_file(file_path: &str) -> Result<Vec<Sgp4>, GpError> {
 /// # Returns
 /// * `checksum` - The checksum of the TLE line (integer 0-9)
 fn calc_checksum(line: &str) -> i32 {
-    // Initialize checksum to 0
     let mut checksum = 0;
 
-    // Loop through the line and calculate the checksum
     for c in line.chars().take(68) {
         match c {
             '0'..='9' => checksum += (c as u8 - b'0') as i32,
@@ -695,7 +748,6 @@ fn calc_checksum(line: &str) -> i32 {
         }
     }
 
-    // Calculate the checksum
     checksum %= 10;
 
     checksum
@@ -716,7 +768,6 @@ fn tle_checksum(line: &str) -> bool {
         return false;
     }
 
-    // Compare the checksum to the last character of the line
     let Ok(digit) = line[68..69].parse::<i32>() else {
         return false;
     };
@@ -767,15 +818,93 @@ fn parse_tle_catalog(field: &str) -> Option<i32> {
     let first_char = catalog.chars().next()?;
     if first_char.is_ascii_digit() {
         // This is a classic numeric catalog number
-        catalog.parse().ok()
+        parse_tle_digits(catalog)
     } else if first_char.is_ascii_alphabetic() {
-        // This is an Alpha-5 catalog number
+        // This is an Alpha-5 catalog number: a letter and exactly four digits
         let alpha = alpha5_digit(first_char)?;
-        let rest: i32 = catalog[1..].parse().ok()?;
-        Some(alpha * 10000 + rest)
+        let rest = &catalog[1..];
+        if rest.len() != 4 {
+            return None;
+        }
+        Some(alpha * 10000 + parse_tle_digits(rest)?)
     } else {
         None
     }
+}
+
+/// Parse a TLE field of decimal digits only
+///
+/// Rejects signs, spaces and anything else that `str::parse` would accept,
+/// so a field such as `-5` cannot stand in for a two-digit year.
+///
+/// # Arguments
+/// * `field` - The trimmed field text
+///
+/// # Returns
+/// * `Some(n)` - The field value
+/// * `None` - If the field is empty, holds a non-digit, or overflows
+fn parse_tle_digits(field: &str) -> Option<i32> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+/// Parse a TLE decimal field as a finite number
+///
+/// # Arguments
+/// * `field` - The field text, possibly padded with spaces
+///
+/// # Returns
+/// * `Some(value)` - The field value
+/// * `None` - If the field does not parse or is NaN or infinite
+fn parse_tle_float(field: &str) -> Option<f64> {
+    field.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a TLE field with an assumed leading decimal point
+///
+/// Spaces count as zeros, as in python-sgp4, so ` 1234` is 0.01234 and the
+/// digits keep their column positions.
+///
+/// # Arguments
+/// * `field` - The digit columns, for example `0006703` for 0.0006703
+///
+/// # Returns
+/// * `Some(value)` - The value in 0 to 1
+/// * `None` - If a column holds anything other than a digit or space
+fn parse_tle_implied_decimal(field: &str) -> Option<f64> {
+    if !field.bytes().all(|b| b.is_ascii_digit() || b == b' ') {
+        return None;
+    }
+    format!("0.{}", field.replace(' ', "0")).parse().ok()
+}
+
+/// Parse a TLE exponential field (second derivative of mean motion or BSTAR)
+///
+/// The 8 columns are a sign, five digits after an assumed decimal point, an
+/// exponent sign and one exponent digit, so `-11606-4` is -0.11606e-4. A sign
+/// column holds a space, `+` or `-`.
+///
+/// # Arguments
+/// * `field` - The 8-column field
+///
+/// # Returns
+/// * `Some(value)` - The field value
+/// * `None` - If a column holds an unexpected character
+fn parse_tle_exp_field(field: &str) -> Option<f64> {
+    let sign_of = |b: u8| match b {
+        b' ' | b'+' => Some(1),
+        b'-' => Some(-1),
+        _ => None,
+    };
+    let bytes = field.as_bytes();
+    if bytes.len() != 8 || !bytes[7].is_ascii_digit() {
+        return None;
+    }
+    let mantissa = parse_tle_implied_decimal(&field[1..6])?;
+    let exponent = sign_of(bytes[6])? * i32::from(bytes[7] - b'0');
+    Some(f64::from(sign_of(bytes[0])?) * mantissa * powi(10.0, exponent))
 }
 
 /// Converts an Alpha-5 digit to an integer
@@ -792,10 +921,8 @@ fn parse_tle_catalog(field: &str) -> Option<i32> {
 /// # References
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 fn alpha5_digit(c: char) -> Option<i32> {
-    // Convert the character to uppercase to match the standard
     let c_upper = c.to_ascii_uppercase();
 
-    // Match the character to the corresponding integer value
     match c_upper {
         'A'..='H' => Some((c_upper as i32) - ('A' as i32) + 10),
         'J'..='N' => Some((c_upper as i32) - ('J' as i32) + 18),
@@ -819,7 +946,6 @@ fn alpha5_digit(c: char) -> Option<i32> {
 /// # References
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 fn alpha5_letter(digit: i32) -> Option<char> {
-    // Match the integer to the corresponding Alpha-5 character
     match digit {
         10..=17 => Some((b'A' + (digit as u8 - 10)) as char),
         18..=22 => Some((b'J' + (digit as u8 - 18)) as char),
@@ -880,12 +1006,17 @@ fn format_tle_catalog_number(catalog: i32) -> Result<String, GpError> {
 /// * `Err(GpError)` - If the designator cannot be written as a TLE field
 ///
 /// # Errors
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If the launch number or piece exceeds 3 characters
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If the year is not a number, the launch number or piece exceeds 3 characters, or the designator is not printable ASCII
 fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
     let intl = intl.trim();
     if intl.is_empty() {
         // Handle case where international designator is not present
         return Ok("        ".to_string());
+    }
+
+    // TLE fields are ASCII; lengths below are counted in bytes
+    if !intl.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(GpError::InvalidTLEInternationalDesignator);
     }
 
     // Collapse YYYY-NNNP back to the two-digit TLE year plus the launch piece
@@ -897,7 +1028,9 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
             return Err(GpError::InvalidTLEInternationalDesignator);
         }
 
-        let year = year_str.parse::<i32>().unwrap_or(0);
+        let year = year_str
+            .parse::<i32>()
+            .map_err(|_| GpError::InvalidTLEInternationalDesignator)?;
         let yy = ((year % 100) + 100) % 100;
         format!("{:02}{}", yy, rest)
     } else if intl.len() > 8 {
@@ -913,7 +1046,8 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
 /// Format a TLE epoch from a UTC datetime
 ///
 /// Writes YYDDD.DDDDDDDD: two-digit year and day of year with eight
-/// fractional digits.
+/// fractional digits. The epoch is first rounded to that 1e-8 day grid, so a
+/// time just before midnight or inside a leap second moves to the next day.
 ///
 /// # Arguments
 /// * `epoch` - The epoch datetime
@@ -923,42 +1057,30 @@ fn format_tle_intl_des(intl: &str) -> Result<String, GpError> {
 /// * `Err(GpError)` - If the datetime cannot be written as a TLE epoch
 ///
 /// # Errors
-/// * [`GpError::InvalidTLEDateTime`] - If the year is before 1957 or after 2056
+/// * [`GpError::InvalidTLEDateTime`] - If the calendar date or time of day is invalid, or the rounded year is before 1957 or after 2056
 fn format_tle_epoch(epoch: &DateTime) -> Result<String, GpError> {
+    // Round onto the TLE grid, so the written day of year always parses back
+    validate_datetime(epoch).map_err(|_| GpError::InvalidTLEDateTime)?;
+    let rounded = round_to_tle_epoch(epoch).ok_or(GpError::InvalidTLEDateTime)?;
+
     // TLE two-digit years cover 1957-2056
-    if !(1957..=2056).contains(&epoch.year) {
+    if !(1957..=2056).contains(&rounded.year) {
         return Err(GpError::InvalidTLEDateTime);
     }
-
-    // TLE years are stored modulo 100
-    let two_digit_year = ((epoch.year % 100) + 100) % 100;
-
-    // Check for leap year
-    let is_leap = (epoch.year % 4 == 0 && epoch.year % 100 != 0) || (epoch.year % 400 == 0);
-
-    // Days per month (non-leap year)
-    let days_per_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let two_digit_year = rounded.year % 100;
 
     // Sum complete months to get the integer day of year
-    let mut day_int = epoch.day;
-    for m in 1..epoch.month {
-        let days_this_month = if m == 2 && is_leap {
-            29 // February in leap year
-        } else {
-            days_per_month[(m - 1) as usize]
-        };
-        day_int += days_this_month;
-    }
+    let day_int: i32 = rounded.day
+        + (1..rounded.month)
+            .map(|m| days_in_month(rounded.year, m))
+            .sum::<i32>();
 
-    // Convert clock time to a fractional day
-    let mut second = epoch.second;
-    if second < 0.0 {
-        second = 0.0;
-    }
-    let day_frac = (epoch.hour as f64 * 3600.0 + epoch.minute as f64 * 60.0 + second) / 86400.0;
-    let dayofyr = day_int as f64 + day_frac;
+    // The rounded time of day is a whole number of 1e-8 day ticks
+    let micros_of_day = (rounded.hour as i64 * 3600 + rounded.minute as i64 * 60) * 1_000_000
+        + round(rounded.second * 1e6) as i64;
+    let ticks = micros_of_day / TLE_TICK_MICROS;
 
-    Ok(format!("{:02}{:012.8}", two_digit_year, dayofyr))
+    Ok(format!("{:02}{:03}.{:08}", two_digit_year, day_int, ticks))
 }
 
 /// Format the TLE-printed first derivative of mean motion
@@ -973,7 +1095,7 @@ fn format_tle_epoch(epoch: &DateTime) -> Result<String, GpError> {
 /// * A 10-character mean-motion-dot field
 fn format_tle_ndot(value: f64) -> String {
     // Eight digits after the implied 0. prefix
-    let mut digits = (value.abs() * 1e8).round() as i64;
+    let mut digits = round(abs(value) * 1e8) as i64;
     if digits > 99999999 {
         digits = 99999999;
     }
@@ -1001,12 +1123,18 @@ fn format_tle_exp(value: f64) -> String {
     }
 
     let sign = if value < 0.0 { '-' } else { ' ' };
-    let abs = value.abs();
+    let magnitude = abs(value);
 
-    // Mantissa in [0.1, 1) so the five digits sit after an implied decimal
-    let mut exp = abs.log10().floor() as i32 + 1;
-    let mantissa = abs / 10f64.powi(exp);
-    let mut digits = (mantissa * 100000.0).round() as i32;
+    // Mantissa in [0.1, 1) so the five digits sit after an implied decimal.
+    // Clamp the exponent first so the power of ten cannot overflow or underflow
+    let mut exp = floor(log10(magnitude)) as i32 + 1;
+    if exp > 10 {
+        return format!("{}99999+9", sign);
+    } else if exp < -10 {
+        return " 00000+0".to_string();
+    }
+    let mantissa = magnitude / powi(10f64, exp);
+    let mut digits = round(mantissa * 100000.0) as i32;
 
     if digits >= 100000 {
         digits = 10000;
@@ -1040,7 +1168,7 @@ fn format_tle_exp(value: f64) -> String {
 /// * A 7-character eccentricity field
 fn format_tle_eccentricity(eccentricity: f64) -> String {
     // Seven digits after the implied 0. prefix
-    let mut digits = (eccentricity.abs() * 1e7).round() as i64;
+    let mut digits = round(abs(eccentricity) * 1e7) as i64;
     digits = digits.clamp(0, 9999999);
     format!("{:07}", digits)
 }
@@ -1085,11 +1213,10 @@ fn format_tle_line1(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     let catalog = format_tle_catalog_number(gp.satellite_catalog_number)?;
 
     // Classification
-    let classification = if gp.classification.is_ascii_graphic() {
-        gp.classification
-    } else {
-        'U'
-    };
+    if !gp.classification.is_ascii_graphic() {
+        return Err(GpError::InvalidClassification);
+    }
+    let classification = gp.classification;
 
     // International designator
     let intl_des = format_tle_intl_des(&gp.international_designator)?;
@@ -1098,10 +1225,10 @@ fn format_tle_line1(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     let epoch = format_tle_epoch(&gp.epoch_datetime)?;
 
     // 1st derivative of mean motion (TLE prints the stored value divided by 2)
-    let ndot = format_tle_ndot(gp.first_derivative_of_mean_motion / 2.0);
+    let ndot = format_tle_ndot(gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0);
 
     // 2nd derivative of mean motion (TLE prints the stored value divided by 6)
-    let nddot = format_tle_exp(gp.second_derivative_of_mean_motion / 6.0);
+    let nddot = format_tle_exp(gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0);
 
     // BSTAR drag term
     let bstar = format_tle_exp(gp.bstar);
@@ -1140,22 +1267,23 @@ fn format_tle_line2(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     let catalog = format_tle_catalog_number(gp.satellite_catalog_number)?;
 
     // Inclination [degs]
-    let inclination = format!("{:8.4}", gp.inclination);
+    let inclination = format!("{:8.4}", gp.inclination_deg);
 
     // Right ascension of ascending node [degs]
-    let right_ascension_of_ascending_node = format!("{:8.4}", gp.right_ascension_of_ascending_node);
+    let right_ascension_of_ascending_node =
+        format!("{:8.4}", gp.right_ascension_of_ascending_node_deg);
 
     // Eccentricity (decimal point assumed)
     let ecc = format_tle_eccentricity(gp.eccentricity);
 
     // Argument of perigee [degs]
-    let argument_of_perigee = format!("{:8.4}", gp.argument_of_perigee);
+    let argument_of_perigee = format!("{:8.4}", gp.argument_of_perigee_deg);
 
     // Mean anomaly [degs]
-    let mean_anomaly = format!("{:8.4}", gp.mean_anomaly);
+    let mean_anomaly = format!("{:8.4}", gp.mean_anomaly_deg);
 
     // Mean motion [revs/day]
-    let mean_motion = format!("{:11.8}", gp.mean_motion);
+    let mean_motion = format!("{:11.8}", gp.mean_motion_rev_per_day);
 
     // Revolution number at epoch (5 digits)
     let rev = format!("{:>5}", gp.revolution_number_at_epoch.rem_euclid(100000));
@@ -1174,10 +1302,41 @@ fn format_tle_line2(gp: &GenPerturbElementSet) -> Result<String, GpError> {
     tle_line_with_checksum(&line68)
 }
 
+/// Check that every floating-point GP field is finite before writing it
+///
+/// # Arguments
+/// * `gp` - The element set to check
+///
+/// # Returns
+/// * `Ok(())` - If every floating-point field is finite
+/// * `Err(GpError)` - If a field is NaN or infinite
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+fn check_gp_finite(gp: &GenPerturbElementSet) -> Result<(), GpError> {
+    let values = [
+        gp.first_derivative_of_mean_motion_rev_per_day2,
+        gp.second_derivative_of_mean_motion_rev_per_day3,
+        gp.bstar,
+        gp.inclination_deg,
+        gp.right_ascension_of_ascending_node_deg,
+        gp.eccentricity,
+        gp.argument_of_perigee_deg,
+        gp.mean_anomaly_deg,
+        gp.mean_motion_rev_per_day,
+    ];
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(GpError::NonFiniteValue)
+    }
+}
+
 /// Build one TLE from a general perturbation element set
 ///
 /// A name line (line 0) is written when [`GenPerturbElementSet::common_name`]
-/// is non-empty. Names longer than 24 characters are truncated. MEAN_MOTION
+/// is non-empty. Names must be printable ASCII, and names longer than 24
+/// characters are truncated. MEAN_MOTION
 /// derivatives are written as the TLE-printed values (stored derivatives
 /// divided by 2 and 6).
 ///
@@ -1188,10 +1347,14 @@ fn format_tle_line2(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// * `Ok(String)` - One TLE in 2-line or 3-line format, including a trailing newline
 /// * `Err(GpError)` - If a TLE field cannot be written
 fn gp_to_tle(gp: &GenPerturbElementSet) -> Result<String, GpError> {
+    check_gp_finite(gp)?;
     let mut tle = String::new();
 
-    // Optional name line (TLE line 0)
+    // Optional name line (TLE line 0), which must be printable ASCII
     let name = gp.common_name.trim();
+    if !name.chars().all(|c| (' '..='~').contains(&c)) {
+        return Err(GpError::InvalidTLEName);
+    }
     if !name.is_empty() {
         let mut name = name.to_string();
         if name.len() > 24 {
@@ -1226,9 +1389,12 @@ fn gp_to_tle(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// * `Err(GpError)` - If a TLE field cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidTLEName`] - If a name contains a character that is not printable ASCII
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
 /// * [`GpError::InvalidTLECatalogNumber`] - If a catalog number is negative or greater than 339999
-/// * [`GpError::InvalidTLEDateTime`] - If an epoch year is before 1957 or after 2056
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If a launch number or piece exceeds 3 characters
+/// * [`GpError::InvalidTLEDateTime`] - If an epoch calendar date or time of day is invalid, or its rounded year is before 1957 or after 2056
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If a designator year is not a number, a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
 /// * [`GpError::InvalidTLELine`] - If a formatted TLE data line is not 68 characters before the checksum
 ///
 /// # Examples
@@ -1257,7 +1423,6 @@ fn gp_to_tle(gp: &GenPerturbElementSet) -> Result<String, GpError> {
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
 pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
-    // Serialize each element set as one TLE
     let mut records = String::new();
     for sgp4 in sgp4s {
         records.push_str(&gp_to_tle(&sgp4.gp)?);
@@ -1280,9 +1445,12 @@ pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// * `Err(GpError)` - If a TLE field cannot be written or the file cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidTLEName`] - If a name contains a character that is not printable ASCII
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
 /// * [`GpError::InvalidTLECatalogNumber`] - If a catalog number is negative or greater than 339999
-/// * [`GpError::InvalidTLEDateTime`] - If an epoch year is before 1957 or after 2056
-/// * [`GpError::InvalidTLEInternationalDesignator`] - If a launch number or piece exceeds 3 characters
+/// * [`GpError::InvalidTLEDateTime`] - If an epoch calendar date or time of day is invalid, or its rounded year is before 1957 or after 2056
+/// * [`GpError::InvalidTLEInternationalDesignator`] - If a designator year is not a number, a launch number or piece exceeds 3 characters, or a designator is not printable ASCII
 /// * [`GpError::InvalidTLELine`] - If a formatted TLE data line is not 68 characters before the checksum
 /// * [`GpError::Io`] - If the file cannot be written
 ///
@@ -1318,8 +1486,8 @@ pub fn to_tle_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
 /// # References
 /// - [Celestrak TLE Format](https://celestrak.org/columns/v04n03/#FAQ01)
 /// - [Alpha-5 Standard](https://www.space-track.org/documentation#tle-alpha5)
+#[cfg(feature = "std")]
 pub fn to_tle_file(sgp4s: &[Sgp4], tle_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the TLE file
     let tle_string = to_tle_string(sgp4s)?;
     fs::write(tle_file_path, tle_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
@@ -1450,7 +1618,9 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
     // Iterate through the lines, starting a new record at each CCSDS_OMM_VERS
     for line in omm_kvn_string.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+        // COMMENT lines carry no fields, and a leading one must not become its own record
+        if trimmed.is_empty() || trimmed.to_ascii_uppercase().starts_with("COMMENT") {
             continue;
         }
 
@@ -1470,7 +1640,6 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -1535,31 +1704,12 @@ pub fn from_omm_kvn_string(omm_kvn_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
+#[cfg(feature = "std")]
 pub fn from_omm_kvn_file(omm_kvn_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM KVN file
     let omm_kvn_string =
         fs::read_to_string(omm_kvn_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_kvn_string(&omm_kvn_string)
-}
-
-/// Parse a KVN field from OMM record lines
-///
-/// Search the provided lines for a key-value entry matching the given field
-/// name. Missing or empty fields return a type-specific default: 0 for numbers
-/// and an empty string for strings. Classification defaults to U.
-///
-/// # Arguments
-/// * `lines` - The KVN lines of one OMM record
-/// * `field` - The KVN keyword to look up
-///
-/// # Returns
-/// * `Ok(T)` - The parsed value as the requested type
-/// * `Err(GpError)` - If a present field cannot be parsed
-#[cfg(test)]
-fn kvn_parse<T: FromOmm>(lines: &[&str], field: &str) -> Result<T, GpError> {
-    omm_typed_value(kvn_lookup(lines, field), field)
 }
 
 /// Look up a KVN keyword and return the cleaned value, if present
@@ -1572,7 +1722,6 @@ fn kvn_parse<T: FromOmm>(lines: &[&str], field: &str) -> Result<T, GpError> {
 /// * `Some(value)` - The cleaned field value
 /// * `None` - If the field is not present
 fn kvn_lookup(lines: &[&str], field: &str) -> Option<String> {
-    // Search each line for a matching KVN keyword
     for line in lines {
         let line = line.trim();
 
@@ -1581,7 +1730,6 @@ fn kvn_lookup(lines: &[&str], field: &str) -> Option<String> {
             continue;
         }
 
-        // Split KEY = VALUE
         let Some((keyword, value)) = line.split_once('=') else {
             continue;
         };
@@ -1630,45 +1778,51 @@ fn sgp4_from_omm_lookup<F>(lookup: F) -> Result<Sgp4, GpError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    // Create a General Perturbation Element Set struct
     let gp = GenPerturbElementSet {
         common_name: omm_typed_value(lookup("OBJECT_NAME"), "OBJECT_NAME")?,
         satellite_catalog_number: omm_typed_value(lookup("NORAD_CAT_ID"), "NORAD_CAT_ID")?,
         classification: omm_typed_value(lookup("CLASSIFICATION_TYPE"), "CLASSIFICATION_TYPE")?,
         international_designator: omm_typed_value(lookup("OBJECT_ID"), "OBJECT_ID")?,
         epoch_datetime: omm_typed_value(lookup("EPOCH"), "EPOCH")?,
-        first_derivative_of_mean_motion: omm_typed_value::<f64>(
+        first_derivative_of_mean_motion_rev_per_day2: omm_typed_value::<f64>(
             lookup("MEAN_MOTION_DOT"),
             "MEAN_MOTION_DOT",
         )? * 2.0,
-        second_derivative_of_mean_motion: omm_typed_value::<f64>(
+        second_derivative_of_mean_motion_rev_per_day3: omm_typed_value::<f64>(
             lookup("MEAN_MOTION_DDOT"),
             "MEAN_MOTION_DDOT",
         )? * 6.0,
         bstar: omm_typed_value(lookup("BSTAR"), "BSTAR")?,
         ephemeris_type: omm_typed_value(lookup("EPHEMERIS_TYPE"), "EPHEMERIS_TYPE")?,
         element_set_number: omm_typed_value(lookup("ELEMENT_SET_NO"), "ELEMENT_SET_NO")?,
-        inclination: omm_typed_value(lookup("INCLINATION"), "INCLINATION")?,
-        right_ascension_of_ascending_node: omm_typed_value(
+        inclination_deg: omm_typed_value(lookup("INCLINATION"), "INCLINATION")?,
+        right_ascension_of_ascending_node_deg: omm_typed_value(
             lookup("RA_OF_ASC_NODE"),
             "RA_OF_ASC_NODE",
         )?,
         eccentricity: omm_typed_value(lookup("ECCENTRICITY"), "ECCENTRICITY")?,
-        argument_of_perigee: omm_typed_value(lookup("ARG_OF_PERICENTER"), "ARG_OF_PERICENTER")?,
-        mean_anomaly: omm_typed_value(lookup("MEAN_ANOMALY"), "MEAN_ANOMALY")?,
-        mean_motion: omm_typed_value(lookup("MEAN_MOTION"), "MEAN_MOTION")?,
+        argument_of_perigee_deg: omm_typed_value(lookup("ARG_OF_PERICENTER"), "ARG_OF_PERICENTER")?,
+        mean_anomaly_deg: omm_typed_value(lookup("MEAN_ANOMALY"), "MEAN_ANOMALY")?,
+        mean_motion_rev_per_day: omm_typed_value(lookup("MEAN_MOTION"), "MEAN_MOTION")?,
         revolution_number_at_epoch: omm_typed_value(lookup("REV_AT_EPOCH"), "REV_AT_EPOCH")?,
         tle_checksum_valid: None,
     };
 
-    // Initialize the SGP4 parameters
+    // A finite field can still overflow when scaled by 2 or 6
+    if !gp.first_derivative_of_mean_motion_rev_per_day2.is_finite()
+        || !gp.second_derivative_of_mean_motion_rev_per_day3.is_finite()
+    {
+        return Err(GpError::InvalidOmmField);
+    }
+
     init_sgp4(&gp, None).map_err(GpError::Sgp4)
 }
 
 /// Clean a KVN value string
 ///
-/// Trim whitespace, strip matching double quotes, and remove optional trailing
-/// units written in square brackets.
+/// Trim whitespace and strip matching double quotes. Trailing units in square
+/// brackets are left for the numeric parsers, so a name such as `NOAA 19 [+]`
+/// keeps its brackets.
 ///
 /// # Arguments
 /// * `value` - The raw value text to the right of the equals sign
@@ -1684,12 +1838,21 @@ fn clean_kvn_value(value: &str) -> String {
         v = v.trim();
     }
 
-    // Strip optional units in square brackets
-    if let Some(idx) = v.find('[') {
-        v = v[..idx].trim();
-    }
-
     v.to_string()
+}
+
+/// Strip optional trailing KVN units from a numeric value
+///
+/// # Arguments
+/// * `value` - A cleaned value, for example `15.5 [rev/day]`
+///
+/// # Returns
+/// * The value without a trailing bracketed unit, for example `15.5`
+fn strip_kvn_units(value: &str) -> &str {
+    match value.rfind('[') {
+        Some(idx) if value.ends_with(']') => value[..idx].trim(),
+        _ => value,
+    }
 }
 
 /// Format one CCSDS KVN keyword and value line
@@ -1730,31 +1893,11 @@ fn trim_decimal_zeros(value: &str) -> String {
     trimmed.to_string()
 }
 
-/// Strip a leading zero before a decimal point
-///
-/// Celestrak OMM text uses `.00147468` rather than `0.00147468`. Whole
-/// numbers such as `0` are left unchanged.
-///
-/// # Arguments
-/// * `value` - A decimal number already formatted as text
-///
-/// # Returns
-/// * The number text without a leading zero before the decimal point
-fn strip_leading_decimal_zero(value: &str) -> String {
-    if let Some(rest) = value.strip_prefix("-0.") {
-        return format!("-.{}", rest);
-    }
-    if let Some(rest) = value.strip_prefix("0.") {
-        return format!(".{}", rest);
-    }
-    value.to_string()
-}
-
 /// Format an OMM decimal number
 ///
 /// Rounds to 12 decimal places to suppress binary float noise, then drops
-/// trailing zeros. Values between -1 and 1 are written without a leading
-/// zero (`.###`). Zero is written as `0`.
+/// trailing zeros. Values between -1 and 1 keep their leading zero
+/// (`0.###`). Zero, and anything that rounds to it, is written as `0`.
 ///
 /// # Arguments
 /// * `value` - The number to format
@@ -1762,18 +1905,20 @@ fn strip_leading_decimal_zero(value: &str) -> String {
 /// # Returns
 /// * Decimal text suitable for a KVN, XML, or CSV value
 fn format_omm_decimal(value: f64) -> String {
-    if value == 0.0 {
+    // Exact decimal formatting rounds without scaling, so huge values cannot overflow
+    let text = trim_decimal_zeros(&format!("{:.12}", value));
+    if text == "-0" {
         return "0".to_string();
     }
-
-    let rounded = (value * 1e12).round() / 1e12;
-    strip_leading_decimal_zero(&trim_decimal_zeros(&format!("{:.12}", rounded)))
+    text
 }
 
 /// Format an OMM scientific-notation number
 ///
-/// Matches Celestrak style: a leading decimal mantissa and an explicit
-/// exponent sign, for example `.39221734E-3`. Zero is written as `0`.
+/// Writes a mantissa in [0.1, 1) with up to 10 significant digits and an
+/// explicit exponent sign, for example `0.39221734E-3`. Digits come from
+/// exact decimal formatting, so values of any magnitude round correctly.
+/// Zero is written as `0`.
 ///
 /// # Arguments
 /// * `value` - The number to format
@@ -1786,77 +1931,96 @@ fn format_omm_sci(value: f64) -> String {
         return "0".to_string();
     }
 
+    // Exact formatting with 10 significant digits, e.g. "3.922173400e-4"
     let sign = if value < 0.0 { "-" } else { "" };
-    let abs = value.abs();
+    let text = format!("{:.9e}", abs(value));
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((text.as_str(), "0"));
 
-    // Mantissa in [0.1, 1) so the leading digit sits after the decimal point
-    let mut exp = abs.log10().floor() as i32 + 1;
-    let mut mantissa = abs / 10f64.powi(exp);
+    // Shift from a d.ddd mantissa to a 0.dddd mantissa
+    let exponent = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
 
-    if mantissa >= 1.0 {
-        mantissa /= 10.0;
-        exp += 1;
-    } else if mantissa < 0.1 {
-        mantissa *= 10.0;
-        exp -= 1;
-    }
-
-    // 10 digits after the decimal, then drop trailing zeros
-    const SCALE: f64 = 10_000_000_000.0;
-    let mut digits = (mantissa * SCALE).round() as i64;
-    if digits >= 10_000_000_000 {
-        exp += 1;
-        digits = 1_000_000_000;
-    }
-
-    let mut frac = format!("{:010}", digits);
-    frac = frac.trim_end_matches('0').to_string();
-    if frac.is_empty() {
-        frac = "0".to_string();
-    }
-
-    let exp_sign = if exp >= 0 { "+" } else { "-" };
-    format!("{}.{}E{}{}", sign, frac, exp_sign, exp.abs())
+    let exp_sign = if exponent >= 0 { "+" } else { "-" };
+    format!("{sign}0.{digits}E{exp_sign}{}", exponent.unsigned_abs())
 }
 
 /// Format an OMM EPOCH string from a UTC datetime
 ///
 /// Writes `YYYY-MM-DDTHH:MM:SS.ssssss` with six fractional-second digits.
+/// Seconds are rounded to the microsecond, and a second that rounds up to 60
+/// carries into the next minute. A leap second is written as second 60.
 ///
 /// # Arguments
 /// * `epoch` - The epoch datetime
 ///
 /// # Returns
-/// * The EPOCH value in CCSDS calendar form
-fn format_omm_epoch(epoch: &DateTime) -> String {
-    let mut second = epoch.second;
-    if second < 0.0 {
-        second = 0.0;
-    }
-    if second >= 60.0 {
-        second = 59.999999;
-    }
+/// * `Ok(String)` - The EPOCH value in CCSDS calendar form
+/// * `Err(GpError)` - If the epoch is not a valid datetime
+///
+/// # Errors
+/// * [`GpError::InvalidOmmEpoch`] - If the calendar date or time of day is invalid
+fn format_omm_epoch(epoch: &DateTime) -> Result<String, GpError> {
+    validate_datetime(epoch).map_err(|_| GpError::InvalidOmmEpoch)?;
+    let (rounded, micros) = round_to_microseconds(epoch).ok_or(GpError::InvalidOmmEpoch)?;
 
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:09.6}",
-        epoch.year, epoch.month, epoch.day, epoch.hour, epoch.minute, second
-    )
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+        rounded.year,
+        rounded.month,
+        rounded.day,
+        rounded.hour,
+        rounded.minute,
+        rounded.second as i64,
+        micros
+    ))
 }
 
 /// Format a classification character for OMM export
-///
-/// Non-printable values default to unclassified (`U`).
 ///
 /// # Arguments
 /// * `classification` - The GP classification character
 ///
 /// # Returns
-/// * A single-character CLASSIFICATION_TYPE value
-fn format_omm_classification(classification: char) -> String {
-    if classification.is_ascii_graphic() {
-        return classification.to_string();
+/// * `Ok(String)` - A single-character CLASSIFICATION_TYPE value
+/// * `Err(GpError)` - If the classification is not printable ASCII
+///
+/// # Errors
+/// * [`GpError::InvalidClassification`] - If the classification is not a printable ASCII character
+fn format_omm_classification(classification: char) -> Result<String, GpError> {
+    if !classification.is_ascii_graphic() {
+        return Err(GpError::InvalidClassification);
     }
-    "U".to_string()
+    Ok(classification.to_string())
+}
+
+/// Check that the OMM text fields contain no control characters
+///
+/// A line break in OBJECT_NAME or OBJECT_ID would split a KVN record and
+/// could add a keyword, so every OMM writer rejects control characters.
+///
+/// # Arguments
+/// * `gp` - The element set to check
+///
+/// # Returns
+/// * `Ok(())` - If OBJECT_NAME and OBJECT_ID contain no control characters
+/// * `Err(GpError)` - If either contains a control character
+///
+/// # Errors
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+fn check_omm_text(gp: &GenPerturbElementSet) -> Result<(), GpError> {
+    let fields = [
+        gp.common_name.as_str(),
+        gp.international_designator.as_str(),
+    ];
+    if fields
+        .iter()
+        .any(|field| field.chars().any(char::is_control))
+    {
+        return Err(GpError::InvalidOmmText);
+    }
+    Ok(())
 }
 
 /// Build one OMM KVN record from a general perturbation element set
@@ -1869,13 +2033,23 @@ fn format_omm_classification(classification: char) -> String {
 /// * `gp` - The element set to serialize
 ///
 /// # Returns
-/// * One OMM record in KVN format, including a trailing newline
-fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
-    // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+/// * `Ok(String)` - One OMM record in KVN format, including a trailing newline
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If the epoch is not a valid datetime
+fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> Result<String, GpError> {
+    check_gp_finite(gp)?;
+    check_omm_text(gp)?;
 
-    vec![
+    // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
+
+    Ok(vec![
         // Header
         format_kvn_line("CCSDS_OMM_VERS", "2.0"),
         format_kvn_line("CREATION_DATE", ""),
@@ -1887,28 +2061,31 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
         format_kvn_line("CENTER_NAME", "EARTH"),
         format_kvn_line("REF_FRAME", "TEME"),
         format_kvn_line("TIME_SYSTEM", "UTC"),
-        format_kvn_line("MEAN_ELEMENT_THEORY", "SGP/SGP4"),
+        format_kvn_line("MEAN_ELEMENT_THEORY", "SGP4"),
         String::new(),
         // Mean elements
-        format_kvn_line("EPOCH", &format_omm_epoch(&gp.epoch_datetime)),
-        format_kvn_line("MEAN_MOTION", &format_omm_decimal(gp.mean_motion)),
+        format_kvn_line("EPOCH", &format_omm_epoch(&gp.epoch_datetime)?),
+        format_kvn_line(
+            "MEAN_MOTION",
+            &format_omm_decimal(gp.mean_motion_rev_per_day),
+        ),
         format_kvn_line("ECCENTRICITY", &format_omm_decimal(gp.eccentricity)),
-        format_kvn_line("INCLINATION", &format_omm_decimal(gp.inclination)),
+        format_kvn_line("INCLINATION", &format_omm_decimal(gp.inclination_deg)),
         format_kvn_line(
             "RA_OF_ASC_NODE",
-            &format_omm_decimal(gp.right_ascension_of_ascending_node),
+            &format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
         ),
         format_kvn_line(
             "ARG_OF_PERICENTER",
-            &format_omm_decimal(gp.argument_of_perigee),
+            &format_omm_decimal(gp.argument_of_perigee_deg),
         ),
-        format_kvn_line("MEAN_ANOMALY", &format_omm_decimal(gp.mean_anomaly)),
+        format_kvn_line("MEAN_ANOMALY", &format_omm_decimal(gp.mean_anomaly_deg)),
         String::new(),
         // TLE / SGP4 parameters
         format_kvn_line("EPHEMERIS_TYPE", &gp.ephemeris_type.to_string()),
         format_kvn_line(
             "CLASSIFICATION_TYPE",
-            &format_omm_classification(gp.classification),
+            &format_omm_classification(gp.classification)?,
         ),
         format_kvn_line("NORAD_CAT_ID", &gp.satellite_catalog_number.to_string()),
         format_kvn_line("ELEMENT_SET_NO", &gp.element_set_number.to_string()),
@@ -1919,7 +2096,7 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
         // Trailing newline so concatenated records split on CCSDS_OMM_VERS
         String::new(),
     ]
-    .join("\n")
+    .join("\n"))
 }
 
 /// Builds a CCSDS KVN OMM string from a slice of [`Sgp4`] structs.
@@ -1927,7 +2104,7 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
 /// Each element set is written as one OMM record starting with
 /// `CCSDS_OMM_VERS`. Metadata fields that are not stored on
 /// [`GenPerturbElementSet`] are filled with SGP4 defaults: Earth-centered,
-/// TEME, UTC, and SGP/SGP4. CREATION_DATE and ORIGINATOR are left empty.
+/// TEME, UTC, and SGP4. CREATION_DATE and ORIGINATOR are left empty.
 /// OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
 /// (the stored derivatives divided by 2 and 6).
 ///
@@ -1937,7 +2114,14 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
 /// * `sgp4s` - The SGP4 structs to export
 ///
 /// # Returns
-/// * `String` - One or more OMM records in KVN format
+/// * `Ok(String)` - One or more OMM records in KVN format
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
 ///
 /// # Examples
 /// ```rust
@@ -1963,7 +2147,7 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
 ///
 /// // Parse, export, and parse again
 /// let sgp4s = from_omm_kvn_string(omm).unwrap();
-/// let exported = to_omm_kvn_string(&sgp4s);
+/// let exported = to_omm_kvn_string(&sgp4s).unwrap();
 /// let reparsed = from_omm_kvn_string(&exported).unwrap();
 ///
 /// // Assert the round-trip catalog number and name
@@ -1976,14 +2160,13 @@ fn gp_to_omm_kvn(gp: &GenPerturbElementSet) -> String {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
-pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> String {
-    // Serialize each element set as one KVN record
+pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
     let mut records = String::new();
     for sgp4 in sgp4s {
-        records.push_str(&gp_to_omm_kvn(&sgp4.gp));
+        records.push_str(&gp_to_omm_kvn(&sgp4.gp)?);
     }
 
-    records
+    Ok(records)
 }
 
 /// Writes a CCSDS KVN OMM file from a slice of [`Sgp4`] structs.
@@ -1997,9 +2180,13 @@ pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> String {
 ///
 /// # Returns
 /// * `Ok(())` - If the file is written
-/// * `Err(GpError)` - If the file cannot be written
+/// * `Err(GpError)` - If a field cannot be written or the file cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
 /// * [`GpError::Io`] - If the file cannot be written
 ///
 /// # Examples
@@ -2046,9 +2233,9 @@ pub fn to_omm_kvn_string(sgp4s: &[Sgp4]) -> String {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
+#[cfg(feature = "std")]
 pub fn to_omm_kvn_file(sgp4s: &[Sgp4], omm_kvn_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the KVN file
-    let omm_kvn_string = to_omm_kvn_string(sgp4s);
+    let omm_kvn_string = to_omm_kvn_string(sgp4s)?;
     fs::write(omm_kvn_file_path, omm_kvn_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
 }
@@ -2064,8 +2251,8 @@ pub fn to_omm_kvn_file(sgp4s: &[Sgp4], omm_kvn_file_path: &str) -> Result<(), Gp
 /// # Returns
 /// * A map of OMM keyword to text value
 #[cfg(feature = "xml")]
-fn xml_omm_fields(omm: Node) -> HashMap<String, String> {
-    let mut fields = HashMap::new();
+fn xml_omm_fields(omm: Node) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
 
     for node in omm.descendants() {
         if !node.is_element() {
@@ -2158,7 +2345,6 @@ fn xml_omm_fields(omm: Node) -> HashMap<String, String> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "xml")]
 pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the XML document
     let doc = Document::parse(omm_xml_string).map_err(|_| GpError::InvalidOmmXml)?;
 
     // Each omm element is one GP record
@@ -2176,7 +2362,6 @@ pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -2248,13 +2433,11 @@ pub fn from_omm_xml_string(omm_xml_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
-#[cfg(feature = "xml")]
+#[cfg(all(feature = "xml", feature = "std"))]
 pub fn from_omm_xml_file(omm_xml_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM XML file
     let omm_xml_string =
         fs::read_to_string(omm_xml_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_xml_string(&omm_xml_string)
 }
 
@@ -2315,12 +2498,22 @@ fn format_xml_tag(name: &str, value: &str) -> String {
 /// * `gp` - The element set to serialize
 ///
 /// # Returns
-/// * One `omm` element, including a trailing newline
+/// * `Ok(String)` - One `omm` element, including a trailing newline
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If the epoch is not a valid datetime
 #[cfg(feature = "xml")]
-fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
+fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> Result<String, GpError> {
+    check_gp_finite(gp)?;
+    check_omm_text(gp)?;
+
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     let mut xml = String::from("<omm id=\"CCSDS_OMM_VERS\" version=\"2.0\">\n");
     xml.push_str("<header><CREATION_DATE /><ORIGINATOR /></header>");
@@ -2334,11 +2527,11 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
     xml.push_str("</metadata><data><meanElements>");
     xml.push_str(&format_xml_tag(
         "EPOCH",
-        &format_omm_epoch(&gp.epoch_datetime),
+        &format_omm_epoch(&gp.epoch_datetime)?,
     ));
     xml.push_str(&format_xml_tag(
         "MEAN_MOTION",
-        &format_omm_decimal(gp.mean_motion),
+        &format_omm_decimal(gp.mean_motion_rev_per_day),
     ));
     xml.push_str(&format_xml_tag(
         "ECCENTRICITY",
@@ -2346,19 +2539,19 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
     ));
     xml.push_str(&format_xml_tag(
         "INCLINATION",
-        &format_omm_decimal(gp.inclination),
+        &format_omm_decimal(gp.inclination_deg),
     ));
     xml.push_str(&format_xml_tag(
         "RA_OF_ASC_NODE",
-        &format_omm_decimal(gp.right_ascension_of_ascending_node),
+        &format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
     ));
     xml.push_str(&format_xml_tag(
         "ARG_OF_PERICENTER",
-        &format_omm_decimal(gp.argument_of_perigee),
+        &format_omm_decimal(gp.argument_of_perigee_deg),
     ));
     xml.push_str(&format_xml_tag(
         "MEAN_ANOMALY",
-        &format_omm_decimal(gp.mean_anomaly),
+        &format_omm_decimal(gp.mean_anomaly_deg),
     ));
     xml.push_str("</meanElements><tleParameters>");
     xml.push_str(&format_xml_tag(
@@ -2367,7 +2560,7 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
     ));
     xml.push_str(&format_xml_tag(
         "CLASSIFICATION_TYPE",
-        &format_omm_classification(gp.classification),
+        &format_omm_classification(gp.classification)?,
     ));
     xml.push_str(&format_xml_tag(
         "NORAD_CAT_ID",
@@ -2392,7 +2585,7 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
     ));
     xml.push_str("</tleParameters></data></segment></body></omm>\n");
 
-    xml
+    Ok(xml)
 }
 
 /// Builds a CCSDS XML OMM string from a slice of [`Sgp4`] structs.
@@ -2411,7 +2604,14 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
 /// * `sgp4s` - The SGP4 structs to export
 ///
 /// # Returns
-/// * `String` - An NDM XML document containing one or more OMM records
+/// * `Ok(String)` - An NDM XML document containing one or more OMM records
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
 ///
 /// # Examples
 /// ```rust
@@ -2443,7 +2643,7 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
 ///
 /// // Parse, export, and parse again
 /// let sgp4s = from_omm_xml_string(omm).unwrap();
-/// let exported = to_omm_xml_string(&sgp4s);
+/// let exported = to_omm_xml_string(&sgp4s).unwrap();
 /// let reparsed = from_omm_xml_string(&exported).unwrap();
 ///
 /// // Assert the round-trip catalog number and name
@@ -2457,7 +2657,7 @@ fn gp_to_omm_xml(gp: &GenPerturbElementSet) -> String {
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "xml")]
-pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> String {
+pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
     // Wrap all records in an NDM document with the CCSDS schema location
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -2465,11 +2665,11 @@ pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> String {
          xsi:noNamespaceSchemaLocation=\"https://sanaregistry.org/r/ndmxml_unqualified/ndmxml-2.0.0-master-2.0.xsd\">\n",
     );
     for sgp4 in sgp4s {
-        xml.push_str(&gp_to_omm_xml(&sgp4.gp));
+        xml.push_str(&gp_to_omm_xml(&sgp4.gp)?);
     }
     xml.push_str("</ndm>\n");
 
-    xml
+    Ok(xml)
 }
 
 /// Writes a CCSDS XML OMM file from a slice of [`Sgp4`] structs.
@@ -2483,9 +2683,13 @@ pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> String {
 ///
 /// # Returns
 /// * `Ok(())` - If the file is written
-/// * `Err(GpError)` - If the file cannot be written
+/// * `Err(GpError)` - If a field cannot be written or the file cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
 /// * [`GpError::Io`] - If the file cannot be written
 ///
 /// # Examples
@@ -2538,10 +2742,9 @@ pub fn to_omm_xml_string(sgp4s: &[Sgp4]) -> String {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
-#[cfg(feature = "xml")]
+#[cfg(all(feature = "xml", feature = "std"))]
 pub fn to_omm_xml_file(sgp4s: &[Sgp4], omm_xml_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the XML file
-    let omm_xml_string = to_omm_xml_string(sgp4s);
+    let omm_xml_string = to_omm_xml_string(sgp4s)?;
     fs::write(omm_xml_file_path, omm_xml_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
 }
@@ -2624,7 +2827,6 @@ fn sgp4_from_json_record(record: &Value) -> Result<Sgp4, GpError> {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "json")]
 pub fn from_omm_json_string(omm_json_string: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Parse the JSON document
     let value: Value =
         serde_json::from_str(omm_json_string).map_err(|_| GpError::InvalidOmmJson)?;
 
@@ -2642,7 +2844,6 @@ pub fn from_omm_json_string(omm_json_string: &str) -> Result<Vec<Sgp4>, GpError>
         _ => return Err(GpError::InvalidOmmJson),
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -2656,15 +2857,15 @@ pub fn from_omm_json_string(omm_json_string: &str) -> Result<Vec<Sgp4>, GpError>
 /// * `record` - The JSON object to flatten
 ///
 /// # Returns
-/// * `Ok(HashMap)` - A map of OMM keyword to text value
+/// * `Ok(BTreeMap)` - A map of OMM keyword to text value
 /// * `Err(GpError)` - If the JSON value is not an object
 #[cfg(feature = "json")]
-fn json_omm_fields(record: &Value) -> Result<HashMap<String, String>, GpError> {
+fn json_omm_fields(record: &Value) -> Result<BTreeMap<String, String>, GpError> {
     let Some(object) = record.as_object() else {
         return Err(GpError::InvalidOmmJson);
     };
 
-    let mut fields = HashMap::new();
+    let mut fields = BTreeMap::new();
     for (key, value) in object {
         if key.eq_ignore_ascii_case("COMMENT") {
             continue;
@@ -2747,38 +2948,41 @@ fn json_omm_fields(record: &Value) -> Result<HashMap<String, String>, GpError> {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "std"))]
 pub fn from_omm_json_file(omm_json_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM JSON file
     let omm_json_string =
         fs::read_to_string(omm_json_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_json_string(&omm_json_string)
 }
 
 /// Format an OMM number as a JSON numeric literal
 ///
-/// JSON requires a digit before the decimal point, so this does not use
-/// Celestrak KVN scientific notation or a leading-dot fraction. Zero is
-/// written as `0`.
+/// Rounds to 12 significant digits to suppress binary float noise without
+/// losing digits on small values, then writes the shortest JSON number that
+/// round-trips. Zero is written as `0`.
 ///
 /// # Arguments
 /// * `value` - The number to format
 ///
 /// # Returns
-/// * A JSON number literal
+/// * `Ok(String)` - A JSON number literal
+/// * `Err(GpError)` - If the value is NaN or infinite
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If the value is NaN or infinite
 #[cfg(feature = "json")]
-fn format_omm_json_number(value: f64) -> String {
+fn format_omm_json_number(value: f64) -> Result<String, GpError> {
     if value == 0.0 {
-        return "0".to_string();
+        return Ok("0".to_string());
     }
 
-    let rounded = (value * 1e12).round() / 1e12;
-    match serde_json::Number::from_f64(rounded) {
-        Some(n) => n.to_string(),
-        None => "0".to_string(),
-    }
+    let rounded: f64 = format!("{:.11e}", value)
+        .parse()
+        .map_err(|_| GpError::NonFiniteValue)?;
+    serde_json::Number::from_f64(rounded)
+        .map(|n| n.to_string())
+        .ok_or(GpError::NonFiniteValue)
 }
 
 /// Build one OMM JSON object from a general perturbation element set
@@ -2792,54 +2996,68 @@ fn format_omm_json_number(value: f64) -> String {
 /// * `gp` - The element set to serialize
 ///
 /// # Returns
-/// * One pretty-printed JSON object
+/// * `Ok(String)` - One pretty-printed JSON object
+/// * `Err(GpError)` - If a string field cannot be serialized
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If the epoch is not a valid datetime
+/// * [`GpError::OmmJsonWrite`] - If a string field cannot be serialized
 #[cfg(feature = "json")]
-fn gp_to_omm_json(gp: &GenPerturbElementSet) -> String {
+fn gp_to_omm_json(gp: &GenPerturbElementSet) -> Result<String, GpError> {
+    check_gp_finite(gp)?;
+    check_omm_text(gp)?;
+
     // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
 
     let fields = [
         format!(
             "        \"OBJECT_NAME\": {}",
-            serde_json::to_string(&gp.common_name).unwrap()
+            serde_json::to_string(&gp.common_name).map_err(|_| GpError::OmmJsonWrite)?
         ),
         format!(
             "        \"OBJECT_ID\": {}",
-            serde_json::to_string(&gp.international_designator).unwrap()
+            serde_json::to_string(&gp.international_designator)
+                .map_err(|_| GpError::OmmJsonWrite)?
         ),
         format!(
             "        \"EPOCH\": {}",
-            serde_json::to_string(&format_omm_epoch(&gp.epoch_datetime)).unwrap()
+            serde_json::to_string(&format_omm_epoch(&gp.epoch_datetime)?)
+                .map_err(|_| GpError::OmmJsonWrite)?
         ),
         format!(
             "        \"MEAN_MOTION\": {}",
-            format_omm_json_number(gp.mean_motion)
+            format_omm_json_number(gp.mean_motion_rev_per_day)?
         ),
         format!(
             "        \"ECCENTRICITY\": {}",
-            format_omm_json_number(gp.eccentricity)
+            format_omm_json_number(gp.eccentricity)?
         ),
         format!(
             "        \"INCLINATION\": {}",
-            format_omm_json_number(gp.inclination)
+            format_omm_json_number(gp.inclination_deg)?
         ),
         format!(
             "        \"RA_OF_ASC_NODE\": {}",
-            format_omm_json_number(gp.right_ascension_of_ascending_node)
+            format_omm_json_number(gp.right_ascension_of_ascending_node_deg)?
         ),
         format!(
             "        \"ARG_OF_PERICENTER\": {}",
-            format_omm_json_number(gp.argument_of_perigee)
+            format_omm_json_number(gp.argument_of_perigee_deg)?
         ),
         format!(
             "        \"MEAN_ANOMALY\": {}",
-            format_omm_json_number(gp.mean_anomaly)
+            format_omm_json_number(gp.mean_anomaly_deg)?
         ),
         format!("        \"EPHEMERIS_TYPE\": {}", gp.ephemeris_type),
         format!(
             "        \"CLASSIFICATION_TYPE\": {}",
-            serde_json::to_string(&format_omm_classification(gp.classification)).unwrap()
+            serde_json::to_string(&format_omm_classification(gp.classification)?)
+                .map_err(|_| GpError::OmmJsonWrite)?
         ),
         format!("        \"NORAD_CAT_ID\": {}", gp.satellite_catalog_number),
         format!("        \"ELEMENT_SET_NO\": {}", gp.element_set_number),
@@ -2847,18 +3065,18 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> String {
             "        \"REV_AT_EPOCH\": {}",
             gp.revolution_number_at_epoch
         ),
-        format!("        \"BSTAR\": {}", format_omm_json_number(gp.bstar)),
+        format!("        \"BSTAR\": {}", format_omm_json_number(gp.bstar)?),
         format!(
             "        \"MEAN_MOTION_DOT\": {}",
-            format_omm_json_number(mean_motion_dot)
+            format_omm_json_number(mean_motion_dot)?
         ),
         format!(
             "        \"MEAN_MOTION_DDOT\": {}",
-            format_omm_json_number(mean_motion_ddot)
+            format_omm_json_number(mean_motion_ddot)?
         ),
     ];
 
-    format!("    {{\n{}\n    }}", fields.join(",\n"))
+    Ok(format!("    {{\n{}\n    }}", fields.join(",\n")))
 }
 
 /// Builds a Celestrak-style JSON OMM string from a slice of [`Sgp4`] structs.
@@ -2875,7 +3093,15 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> String {
 /// * `sgp4s` - The SGP4 structs to export
 ///
 /// # Returns
-/// * `String` - A JSON array of OMM objects
+/// * `Ok(String)` - A JSON array of OMM objects
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
+/// * [`GpError::OmmJsonWrite`] - If a string field cannot be serialized
 ///
 /// # Examples
 /// ```rust
@@ -2902,7 +3128,7 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> String {
 ///
 /// // Parse, export, and parse again
 /// let sgp4s = from_omm_json_string(omm).unwrap();
-/// let exported = to_omm_json_string(&sgp4s);
+/// let exported = to_omm_json_string(&sgp4s).unwrap();
 /// let reparsed = from_omm_json_string(&exported).unwrap();
 ///
 /// // Assert the round-trip catalog number and name
@@ -2916,19 +3142,18 @@ fn gp_to_omm_json(gp: &GenPerturbElementSet) -> String {
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "json")]
-pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> String {
+pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
     // An empty slice is an empty JSON array
     if sgp4s.is_empty() {
-        return "[]\n".to_string();
+        return Ok("[]\n".to_string());
     }
 
-    // Serialize each element set as one JSON object
     let mut objects = Vec::new();
     for sgp4 in sgp4s {
-        objects.push(gp_to_omm_json(&sgp4.gp));
+        objects.push(gp_to_omm_json(&sgp4.gp)?);
     }
 
-    format!("[\n{}\n]\n", objects.join(",\n"))
+    Ok(format!("[\n{}\n]\n", objects.join(",\n")))
 }
 
 /// Writes a Celestrak-style JSON OMM file from a slice of [`Sgp4`] structs.
@@ -2942,9 +3167,14 @@ pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> String {
 ///
 /// # Returns
 /// * `Ok(())` - If the file is written
-/// * `Err(GpError)` - If the file cannot be written
+/// * `Err(GpError)` - If a field cannot be written or the file cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
+/// * [`GpError::OmmJsonWrite`] - If a string field cannot be serialized
 /// * [`GpError::Io`] - If the file cannot be written
 ///
 /// # Examples
@@ -2992,10 +3222,9 @@ pub fn to_omm_json_string(sgp4s: &[Sgp4]) -> String {
 /// - [CCSDS Orbit Data Messages Specification](https://ccsds.org/Pubs/502x0b3e1.pdf)
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "std"))]
 pub fn to_omm_json_file(sgp4s: &[Sgp4], omm_json_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the JSON file
-    let omm_json_string = to_omm_json_string(sgp4s);
+    let omm_json_string = to_omm_json_string(sgp4s)?;
     fs::write(omm_json_file_path, omm_json_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
 }
@@ -3080,7 +3309,6 @@ pub fn from_omm_csv_string(omm_csv_string: &str) -> Result<Vec<Sgp4>, GpError> {
         sgp4s.push(sgp4_from_csv_record(&headers, &record)?);
     }
 
-    // Return vector of SGP4 structs
     Ok(sgp4s)
 }
 
@@ -3096,8 +3324,8 @@ pub fn from_omm_csv_string(omm_csv_string: &str) -> Result<Vec<Sgp4>, GpError> {
 /// # Returns
 /// * A map of OMM keyword to text value
 #[cfg(feature = "csv")]
-fn csv_omm_fields(headers: &[String], record: &csv::StringRecord) -> HashMap<String, String> {
-    let mut fields = HashMap::new();
+fn csv_omm_fields(headers: &[String], record: &csv::StringRecord) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
 
     for (index, header) in headers.iter().enumerate() {
         if header.is_empty() || header.eq_ignore_ascii_case("COMMENT") {
@@ -3163,11 +3391,9 @@ fn csv_omm_fields(headers: &[String], record: &csv::StringRecord) -> HashMap<Str
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "csv")]
 pub fn from_omm_csv_file(omm_csv_file_path: &str) -> Result<Vec<Sgp4>, GpError> {
-    // Open the OMM CSV file
     let omm_csv_string =
         fs::read_to_string(omm_csv_file_path).map_err(|err| GpError::Io(err.to_string()))?;
 
-    // Parse OMM string into a vector of SGP4 structs
     from_omm_csv_string(&omm_csv_string)
 }
 
@@ -3181,32 +3407,42 @@ pub fn from_omm_csv_file(omm_csv_file_path: &str) -> Result<Vec<Sgp4>, GpError> 
 /// * `gp` - The element set to serialize
 ///
 /// # Returns
-/// * One CSV data row, in [`OMM_CSV_HEADERS`] order
+/// * `Ok([String; 17])` - One CSV data row, in [`OMM_CSV_HEADERS`] order
+/// * `Err(GpError)` - If a field cannot be written
+///
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If the epoch is not a valid datetime
 #[cfg(feature = "csv")]
-fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> [String; 17] {
-    // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
-    let mean_motion_dot = gp.first_derivative_of_mean_motion / 2.0;
-    let mean_motion_ddot = gp.second_derivative_of_mean_motion / 6.0;
+fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> Result<[String; 17], GpError> {
+    check_gp_finite(gp)?;
+    check_omm_text(gp)?;
 
-    [
+    // OMM MEAN_MOTION_DOT and MEAN_MOTION_DDOT are the TLE-printed values
+    let mean_motion_dot = gp.first_derivative_of_mean_motion_rev_per_day2 / 2.0;
+    let mean_motion_ddot = gp.second_derivative_of_mean_motion_rev_per_day3 / 6.0;
+
+    Ok([
         gp.common_name.clone(),
         gp.international_designator.clone(),
-        format_omm_epoch(&gp.epoch_datetime),
-        format_omm_decimal(gp.mean_motion),
+        format_omm_epoch(&gp.epoch_datetime)?,
+        format_omm_decimal(gp.mean_motion_rev_per_day),
         format_omm_decimal(gp.eccentricity),
-        format_omm_decimal(gp.inclination),
-        format_omm_decimal(gp.right_ascension_of_ascending_node),
-        format_omm_decimal(gp.argument_of_perigee),
-        format_omm_decimal(gp.mean_anomaly),
+        format_omm_decimal(gp.inclination_deg),
+        format_omm_decimal(gp.right_ascension_of_ascending_node_deg),
+        format_omm_decimal(gp.argument_of_perigee_deg),
+        format_omm_decimal(gp.mean_anomaly_deg),
         gp.ephemeris_type.to_string(),
-        format_omm_classification(gp.classification),
+        format_omm_classification(gp.classification)?,
         gp.satellite_catalog_number.to_string(),
         gp.element_set_number.to_string(),
         gp.revolution_number_at_epoch.to_string(),
         format_omm_sci(gp.bstar),
         format_omm_sci(mean_motion_dot),
         format_omm_sci(mean_motion_ddot),
-    ]
+    ])
 }
 
 /// Builds a Celestrak-style CSV OMM string from a slice of [`Sgp4`] structs.
@@ -3221,10 +3457,15 @@ fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> [String; 17] {
 /// * `sgp4s` - The SGP4 structs to export
 ///
 /// # Returns
-/// * `String` - A CSV document with a header row and one row per record
+/// * `Ok(String)` - A CSV document with a header row and one row per record
+/// * `Err(GpError)` - If a field cannot be written
 ///
-/// # Panics
-/// * If the in-memory CSV writer fails
+/// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
+/// * [`GpError::OmmCsvWrite`] - If the in-memory CSV writer fails
 ///
 /// # Examples
 /// ```rust
@@ -3238,7 +3479,7 @@ fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> [String; 17] {
 ///
 /// // Parse, export, and parse again
 /// let sgp4s = from_omm_csv_string(omm).unwrap();
-/// let exported = to_omm_csv_string(&sgp4s);
+/// let exported = to_omm_csv_string(&sgp4s).unwrap();
 /// let reparsed = from_omm_csv_string(&exported).unwrap();
 ///
 /// // Assert the round-trip catalog number and name
@@ -3252,20 +3493,20 @@ fn gp_to_omm_csv_row(gp: &GenPerturbElementSet) -> [String; 17] {
 /// - [CCSDS XML Specification for Navigation Data Messages](https://ccsds.org/Pubs/505x0b3e2.pdf)
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "csv")]
-pub fn to_omm_csv_string(sgp4s: &[Sgp4]) -> String {
+pub fn to_omm_csv_string(sgp4s: &[Sgp4]) -> Result<String, GpError> {
     // Write the header row, then one data row per element set
     let mut writer = WriterBuilder::new().from_writer(Vec::new());
     writer
         .write_record(OMM_CSV_HEADERS)
-        .expect("Cannot write OMM CSV");
+        .map_err(|_| GpError::OmmCsvWrite)?;
     for sgp4 in sgp4s {
         writer
-            .write_record(gp_to_omm_csv_row(&sgp4.gp))
-            .expect("Cannot write OMM CSV");
+            .write_record(gp_to_omm_csv_row(&sgp4.gp)?)
+            .map_err(|_| GpError::OmmCsvWrite)?;
     }
 
-    let bytes = writer.into_inner().expect("Cannot write OMM CSV");
-    String::from_utf8(bytes).expect("Cannot write OMM CSV")
+    let bytes = writer.into_inner().map_err(|_| GpError::OmmCsvWrite)?;
+    String::from_utf8(bytes).map_err(|_| GpError::OmmCsvWrite)
 }
 
 /// Writes a Celestrak-style CSV OMM file from a slice of [`Sgp4`] structs.
@@ -3279,9 +3520,14 @@ pub fn to_omm_csv_string(sgp4s: &[Sgp4]) -> String {
 ///
 /// # Returns
 /// * `Ok(())` - If the file is written
-/// * `Err(GpError)` - If the file cannot be written
+/// * `Err(GpError)` - If a field cannot be written or the file cannot be written
 ///
 /// # Errors
+/// * [`GpError::NonFiniteValue`] - If a floating-point field is NaN or infinite
+/// * [`GpError::InvalidOmmText`] - If OBJECT_NAME or OBJECT_ID contains a control character
+/// * [`GpError::InvalidClassification`] - If a classification is not a printable ASCII character
+/// * [`GpError::InvalidOmmEpoch`] - If an epoch calendar date or time of day is invalid
+/// * [`GpError::OmmCsvWrite`] - If the in-memory CSV writer fails
 /// * [`GpError::Io`] - If the file cannot be written
 ///
 /// # Examples
@@ -3318,8 +3564,7 @@ pub fn to_omm_csv_string(sgp4s: &[Sgp4]) -> String {
 /// - [Celestrak GP Data Formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 #[cfg(feature = "csv")]
 pub fn to_omm_csv_file(sgp4s: &[Sgp4], omm_csv_file_path: &str) -> Result<(), GpError> {
-    // Serialize the element sets and write the CSV file
-    let omm_csv_string = to_omm_csv_string(sgp4s);
+    let omm_csv_string = to_omm_csv_string(sgp4s)?;
     fs::write(omm_csv_file_path, omm_csv_string).map_err(|err| GpError::Io(err.to_string()))?;
     Ok(())
 }
@@ -3342,7 +3587,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         s = &s[..s.len() - 1];
     }
 
-    // Split date and time
     let (date, time) = if let Some((date, time)) = s.split_once('T') {
         (date, time)
     } else if let Some((date, time)) = s.split_once(' ') {
@@ -3357,7 +3601,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         return Err(GpError::InvalidOmmEpoch);
     }
 
-    // Parse calendar date
     let year = date_parts[0]
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
@@ -3368,7 +3611,6 @@ fn parse_omm_epoch(epoch: &str) -> Result<DateTime, GpError> {
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
 
-    // Parse clock time
     let hour = time_parts[0]
         .parse::<i32>()
         .map_err(|_| GpError::InvalidOmmEpoch)?;
@@ -3403,6 +3645,9 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+    use std::format;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
     use toml::from_str;
 
     /// Reject a TLE whose two data lines name different catalog numbers
@@ -3424,6 +3669,7 @@ mod tests {
     ///
     /// # Panics
     /// * If the missing file returns anything other than an I/O error
+    #[cfg(feature = "std")]
     #[test]
     fn test_tle_file_io_error() {
         let err = match from_tle_file("test/this_tle_file_does_not_exist.txt") {
@@ -3455,7 +3701,7 @@ mod tests {
     /// Reject TLE epochs outside 1957 through 2056
     ///
     /// # Panics
-    /// * If 1956 or 2057 is accepted
+    /// * If 1956, 2057, or an out-of-range month is accepted
     #[test]
     fn test_invalid_tle_datetime() {
         let mut epoch = DateTime {
@@ -3479,6 +3725,286 @@ mod tests {
             Ok(_) => panic!("expected InvalidTLEDateTime"),
         };
         assert_eq!(err, GpError::InvalidTLEDateTime);
+
+        // An out-of-range month must be rejected, not index past the days-per-month table
+        for month in [0, 13, 14] {
+            epoch.year = 2008;
+            epoch.month = month;
+            let err = match format_tle_epoch(&epoch) {
+                Err(err) => err,
+                Ok(_) => panic!("expected InvalidTLEDateTime for month {month}"),
+            };
+            assert_eq!(err, GpError::InvalidTLEDateTime);
+        }
+    }
+
+    /// Errors display readable messages and expose wrapped causes
+    ///
+    /// # Panics
+    /// * If a message or the source chain differs from the expected text
+    #[test]
+    fn test_error_display_and_source() {
+        use crate::time::DateError;
+        use core::error::Error;
+        use std::boxed::Box;
+
+        // Messages follow the variant docs
+        assert_eq!(
+            GpError::InvalidTleLine0.to_string(),
+            "TLE line 0 is invalid"
+        );
+        assert_eq!(
+            GpError::Io("no such file".to_string()).to_string(),
+            "a file could not be read or written: no such file"
+        );
+        assert_eq!(
+            Sgp4Error::InvalidMeanMotion.to_string(),
+            "mean motion is less than or equal to zero"
+        );
+        assert_eq!(
+            DateError::DateNotUTC.to_string(),
+            "the datetime is not in UTC"
+        );
+
+        // A nested error exposes each cause through source()
+        let err = GpError::Sgp4(Sgp4Error::InvalidDateTime(DateError::DateNotUTC));
+        let mut chain = vec![err.to_string()];
+        let mut source = err.source();
+        while let Some(cause) = source {
+            chain.push(cause.to_string());
+            source = cause.source();
+        }
+        assert_eq!(
+            chain,
+            [
+                "SGP4 initialization failed",
+                "epoch or propagation datetime could not be converted to Julian date",
+                "the datetime is not in UTC",
+            ]
+        );
+        assert!(GpError::InvalidOmmCsv.source().is_none());
+
+        // `?` converts each error type into Box<dyn Error>
+        fn boxed(err: GpError) -> Result<(), Box<dyn Error>> {
+            Err(err)?
+        }
+        assert_eq!(
+            boxed(GpError::NonFiniteValue).unwrap_err().to_string(),
+            "a floating-point GP field to be written is NaN or infinite"
+        );
+    }
+
+    /// Format OMM numbers with leading zeros and full significant digits
+    ///
+    /// # Panics
+    /// * If a formatted number differs from the expected text
+    #[test]
+    fn test_format_omm_numbers() {
+        // Decimals keep the leading zero
+        assert_eq!(format_omm_decimal(0.0006703), "0.0006703");
+        assert_eq!(format_omm_decimal(-0.5), "-0.5");
+        assert_eq!(format_omm_decimal(15.72125391), "15.72125391");
+        assert_eq!(format_omm_decimal(0.0), "0");
+
+        // Values that round to zero lose their sign, and huge values stay digits
+        assert_eq!(format_omm_decimal(-1e-13), "0");
+        assert_eq!(format_omm_decimal(2e296), format!("{:.0}", 2e296));
+
+        // Scientific notation keeps a 0.d mantissa at any magnitude
+        assert_eq!(format_omm_sci(3.9221734e-4), "0.39221734E-3");
+        assert_eq!(format_omm_sci(-1.1606e-5), "-0.11606E-4");
+        assert_eq!(format_omm_sci(1.2345000000000002e-10), "0.12345E-9");
+        assert_eq!(format_omm_sci(0.5), "0.5E+0");
+        assert_eq!(format_omm_sci(9.99999999999e-5), "0.1E-3");
+        assert_eq!(format_omm_sci(5e-324), "0.4940656458E-323");
+        assert_eq!(format_omm_sci(0.0), "0");
+
+        // JSON rounds to significant digits, not decimal places
+        #[cfg(feature = "json")]
+        {
+            assert_eq!(
+                format_omm_json_number(1.2345000000000002e-10),
+                Ok("1.2345e-10".to_string())
+            );
+            assert_eq!(
+                format_omm_json_number(15.72125391),
+                Ok("15.72125391".to_string())
+            );
+            assert_eq!(format_omm_json_number(0.0), Ok("0".to_string()));
+        }
+
+        // KVN and XML agree on the mean element theory
+        let sgp4s = from_tle_string(
+            "\
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+",
+        )
+        .expect("ISS TLE should parse");
+        let kvn = to_omm_kvn_string(&sgp4s).expect("KVN should be written");
+        assert!(kvn.contains("MEAN_ELEMENT_THEORY = SGP4\n"), "{kvn}");
+        #[cfg(feature = "xml")]
+        {
+            let xml = to_omm_xml_string(&sgp4s).expect("XML should be written");
+            assert!(xml.contains("<MEAN_ELEMENT_THEORY>SGP4</MEAN_ELEMENT_THEORY>"));
+        }
+    }
+
+    /// Reject names, designators, and classifications that cannot be written safely
+    ///
+    /// # Panics
+    /// * If a writer accepts an unsafe text field or panics
+    #[test]
+    fn test_export_rejects_bad_text() {
+        let tle = "\
+ISS (ZARYA)
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+";
+        let with = |set: &dyn Fn(&mut GenPerturbElementSet)| {
+            let mut sgp4s = from_tle_string(tle).expect("ISS TLE should parse");
+            set(&mut sgp4s[0].gp);
+            sgp4s
+        };
+
+        // TLE names must be printable ASCII, including the 24-byte cut point
+        for name in [
+            "a\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}\u{c5}",
+            "ONE\nTWO",
+            "TAB\tNAME",
+        ] {
+            let sgp4s = with(&|gp| gp.common_name = name.to_string());
+            assert_eq!(
+                to_tle_string(&sgp4s),
+                Err(GpError::InvalidTLEName),
+                "{name:?}"
+            );
+        }
+
+        // Long ASCII names are still truncated to 24 characters
+        let sgp4s = with(&|gp| gp.common_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string());
+        let exported = to_tle_string(&sgp4s).expect("long ASCII name should be written");
+        assert_eq!(exported.lines().next(), Some("ABCDEFGHIJKLMNOPQRSTUVWX"));
+
+        // TLE international designators must be printable ASCII
+        let sgp4s = with(&|gp| gp.international_designator = "1998-067\u{c5}".to_string());
+        assert_eq!(
+            to_tle_string(&sgp4s),
+            Err(GpError::InvalidTLEInternationalDesignator)
+        );
+
+        // Control characters in OMM text fields are rejected by every OMM writer
+        let bad_text: [fn(&mut GenPerturbElementSet); 2] = [
+            |gp| gp.common_name = "ONE\nTWO = 3".to_string(),
+            |gp| gp.international_designator = "1998-067A\t".to_string(),
+        ];
+        for set in bad_text {
+            let sgp4s = with(&set);
+            let expected = Err(GpError::InvalidOmmText);
+            assert_eq!(to_omm_kvn_string(&sgp4s), expected);
+            #[cfg(feature = "xml")]
+            assert_eq!(to_omm_xml_string(&sgp4s), expected);
+            #[cfg(feature = "json")]
+            assert_eq!(to_omm_json_string(&sgp4s), expected);
+            #[cfg(feature = "csv")]
+            assert_eq!(to_omm_csv_string(&sgp4s), expected);
+        }
+
+        // An unprintable classification is rejected rather than relabeled
+        let sgp4s = with(&|gp| gp.classification = '\u{7}');
+        let expected = Err(GpError::InvalidClassification);
+        assert_eq!(to_tle_string(&sgp4s), expected);
+        assert_eq!(to_omm_kvn_string(&sgp4s), expected);
+        #[cfg(feature = "xml")]
+        assert_eq!(to_omm_xml_string(&sgp4s), expected);
+        #[cfg(feature = "json")]
+        assert_eq!(to_omm_json_string(&sgp4s), expected);
+        #[cfg(feature = "csv")]
+        assert_eq!(to_omm_csv_string(&sgp4s), expected);
+    }
+
+    /// Write OMM epochs that round up to a whole minute as the next minute
+    ///
+    /// # Panics
+    /// * If an epoch is written with a seconds field of 60, or an invalid epoch is accepted
+    #[test]
+    fn test_format_omm_epoch_rounding() {
+        let mut epoch = DateTime {
+            year: 2008,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second: 59.9999999,
+            timezone: Timezone::UTC,
+        };
+        assert_eq!(
+            format_omm_epoch(&epoch),
+            Ok("2009-01-01T00:00:00.000000".to_string())
+        );
+
+        epoch.second = 60.5;
+        assert_eq!(
+            format_omm_epoch(&epoch),
+            Ok("2008-12-31T23:59:60.500000".to_string())
+        );
+
+        epoch.second = 7.25;
+        assert_eq!(
+            format_omm_epoch(&epoch),
+            Ok("2008-12-31T23:59:07.250000".to_string())
+        );
+
+        epoch.month = 13;
+        assert_eq!(format_omm_epoch(&epoch), Err(GpError::InvalidOmmEpoch));
+
+        // Whole-second epochs across a day never write a seconds field of 60
+        for second in 0..86400 {
+            let datetime = dayofyr2utc(2008, 1.0 + second as f64 / 86400.0)
+                .expect("day of year should convert");
+            let text = format_omm_epoch(&datetime).expect("epoch should format");
+            assert_ne!(&text[17..19], "60", "{text}");
+        }
+    }
+
+    /// Reject NaN and infinite fields in every writer
+    ///
+    /// # Panics
+    /// * If a writer accepts a non-finite field or panics
+    #[test]
+    fn test_export_rejects_non_finite() {
+        let tle = "\
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+";
+        let setters: [fn(&mut GenPerturbElementSet, f64); 9] = [
+            |gp, v| gp.first_derivative_of_mean_motion_rev_per_day2 = v,
+            |gp, v| gp.second_derivative_of_mean_motion_rev_per_day3 = v,
+            |gp, v| gp.bstar = v,
+            |gp, v| gp.inclination_deg = v,
+            |gp, v| gp.right_ascension_of_ascending_node_deg = v,
+            |gp, v| gp.eccentricity = v,
+            |gp, v| gp.argument_of_perigee_deg = v,
+            |gp, v| gp.mean_anomaly_deg = v,
+            |gp, v| gp.mean_motion_rev_per_day = v,
+        ];
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (field, set) in setters.iter().enumerate() {
+                let mut sgp4s = from_tle_string(tle).expect("ISS TLE should parse");
+                set(&mut sgp4s[0].gp, value);
+                let expected = Err(GpError::NonFiniteValue);
+
+                assert_eq!(to_tle_string(&sgp4s), expected, "TLE field {field}");
+                assert_eq!(to_omm_kvn_string(&sgp4s), expected, "KVN field {field}");
+                #[cfg(feature = "xml")]
+                assert_eq!(to_omm_xml_string(&sgp4s), expected, "XML field {field}");
+                #[cfg(feature = "json")]
+                assert_eq!(to_omm_json_string(&sgp4s), expected, "JSON field {field}");
+                #[cfg(feature = "csv")]
+                assert_eq!(to_omm_csv_string(&sgp4s), expected, "CSV field {field}");
+            }
+        }
     }
 
     /// Reject a TLE data line that is too short for a checksum
@@ -3515,6 +4041,12 @@ mod tests {
         };
         assert_eq!(err, GpError::InvalidTLEInternationalDesignator);
 
+        let err = match format_tle_intl_des("ABCD-067A") {
+            Err(err) => err,
+            Ok(_) => panic!("expected InvalidTLEInternationalDesignator"),
+        };
+        assert_eq!(err, GpError::InvalidTLEInternationalDesignator);
+
         assert_eq!(format_tle_intl_des("1998-067A").unwrap(), "98067A  ");
         assert_eq!(format_tle_intl_des("2025-286AD").unwrap(), "25286AD ");
         assert_eq!(format_tle_intl_des("2025-001ABC").unwrap(), "25001ABC");
@@ -3537,6 +4069,15 @@ mod tests {
             Ok(_) => panic!("expected InvalidOmmField"),
         };
         assert_eq!(err, GpError::InvalidOmmField);
+
+        // Floats must be finite, including the fields SGP4 never reads
+        for value in ["NaN", "inf", "-infinity", "1e400"] {
+            let kvn = format!("MEAN_MOTION_DOT = {value}");
+            assert!(
+                matches!(from_omm_kvn_string(&kvn), Err(GpError::InvalidOmmField)),
+                "{value}"
+            );
+        }
     }
 
     /// Reject OMM epochs that are not a full UTC timestamp
@@ -3638,6 +4179,7 @@ mod tests {
     ///
     /// # Panics
     /// * If the missing file returns anything other than an I/O error
+    #[cfg(feature = "std")]
     #[test]
     fn test_omm_file_io_error() {
         let err = match from_omm_kvn_file("test/this_omm_file_does_not_exist.txt") {
@@ -3941,7 +4483,7 @@ mod tests {
             name,
             source,
             "n-dot",
-            gp.first_derivative_of_mean_motion,
+            gp.first_derivative_of_mean_motion_rev_per_day2,
             case.first_derivative_of_mean_motion,
         );
         assert_near(
@@ -3949,7 +4491,7 @@ mod tests {
             name,
             source,
             "n-ddot",
-            gp.second_derivative_of_mean_motion,
+            gp.second_derivative_of_mean_motion_rev_per_day3,
             case.second_derivative_of_mean_motion,
         );
         assert_near(key, name, source, "bstar", gp.bstar, case.bstar);
@@ -3966,7 +4508,7 @@ mod tests {
             name,
             source,
             "inclination",
-            gp.inclination,
+            gp.inclination_deg,
             case.inclination,
         );
         assert_near(
@@ -3974,7 +4516,7 @@ mod tests {
             name,
             source,
             "raan",
-            gp.right_ascension_of_ascending_node,
+            gp.right_ascension_of_ascending_node_deg,
             case.right_ascension_of_ascending_node,
         );
         assert_near(
@@ -3990,7 +4532,7 @@ mod tests {
             name,
             source,
             "argp",
-            gp.argument_of_perigee,
+            gp.argument_of_perigee_deg,
             case.argument_of_perigee,
         );
         assert_near(
@@ -3998,7 +4540,7 @@ mod tests {
             name,
             source,
             "mean anomaly",
-            gp.mean_anomaly,
+            gp.mean_anomaly_deg,
             case.mean_anomaly,
         );
         assert_near(
@@ -4006,7 +4548,7 @@ mod tests {
             name,
             source,
             "mean motion",
-            gp.mean_motion,
+            gp.mean_motion_rev_per_day,
             case.mean_motion,
         );
         assert_eq!(
@@ -4050,7 +4592,7 @@ mod tests {
         let cases: ParsingCases =
             from_str(&content).expect("could not parse test/tle_parsing_cases.toml");
 
-        let from_file = from_tle_file("test/tle_parsing_cases.txt")
+        let from_file = from_tle_string(&read_fixture("test/tle_parsing_cases.txt"))
             .expect("could not read test/tle_parsing_cases.txt");
         let expected_file_count = cases.test.values().filter(|c| !c.exception).count();
         assert_eq!(
@@ -4207,7 +4749,7 @@ mod tests {
     #[test]
     fn test_omm_kvn_parsing_cases() {
         let cases = load_omm_parsing_cases();
-        let from_file = from_omm_kvn_file("test/omm_parsing_cases.txt")
+        let from_file = from_omm_kvn_string(&read_fixture("test/omm_parsing_cases.txt"))
             .expect("could not parse test/omm_parsing_cases.txt");
         let expected_file_count = cases.test.values().filter(|c| !c.exception).count();
         assert_eq!(
@@ -4282,12 +4824,12 @@ mod tests {
     #[test]
     fn test_omm_xml_parsing_cases() {
         let cases = load_omm_parsing_cases();
-        let from_xml_file = from_omm_xml_file("test/omm_parsing_cases.xml")
+        let from_xml_file = from_omm_xml_string(&read_fixture("test/omm_parsing_cases.xml"))
             .expect("could not parse test/omm_parsing_cases.xml");
         assert_omm_file_matches_cases(
             &cases,
             &from_xml_file,
-            "from_omm_xml_file",
+            "from_omm_xml_string",
             "omm_parsing_cases.xml",
         );
     }
@@ -4300,12 +4842,12 @@ mod tests {
     #[test]
     fn test_omm_json_parsing_cases() {
         let cases = load_omm_parsing_cases();
-        let from_json_file = from_omm_json_file("test/omm_parsing_cases.json")
+        let from_json_file = from_omm_json_string(&read_fixture("test/omm_parsing_cases.json"))
             .expect("could not parse test/omm_parsing_cases.json");
         assert_omm_file_matches_cases(
             &cases,
             &from_json_file,
-            "from_omm_json_file",
+            "from_omm_json_string",
             "omm_parsing_cases.json",
         );
     }
@@ -4381,13 +4923,15 @@ mod tests {
             exported.epoch_datetime.second
         );
         assert!(
-            (original.first_derivative_of_mean_motion - exported.first_derivative_of_mean_motion)
+            (original.first_derivative_of_mean_motion_rev_per_day2
+                - exported.first_derivative_of_mean_motion_rev_per_day2)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: n-dot"
         );
         assert!(
-            (original.second_derivative_of_mean_motion - exported.second_derivative_of_mean_motion)
+            (original.second_derivative_of_mean_motion_rev_per_day3
+                - exported.second_derivative_of_mean_motion_rev_per_day3)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: n-ddot"
@@ -4405,12 +4949,12 @@ mod tests {
             "{label}: element_set_number"
         );
         assert!(
-            (original.inclination - exported.inclination).abs() < TLE_PARSE_TOL,
+            (original.inclination_deg - exported.inclination_deg).abs() < TLE_PARSE_TOL,
             "{label}: inclination"
         );
         assert!(
-            (original.right_ascension_of_ascending_node
-                - exported.right_ascension_of_ascending_node)
+            (original.right_ascension_of_ascending_node_deg
+                - exported.right_ascension_of_ascending_node_deg)
                 .abs()
                 < TLE_PARSE_TOL,
             "{label}: raan"
@@ -4420,21 +4964,40 @@ mod tests {
             "{label}: eccentricity"
         );
         assert!(
-            (original.argument_of_perigee - exported.argument_of_perigee).abs() < TLE_PARSE_TOL,
+            (original.argument_of_perigee_deg - exported.argument_of_perigee_deg).abs()
+                < TLE_PARSE_TOL,
             "{label}: argp"
         );
         assert!(
-            (original.mean_anomaly - exported.mean_anomaly).abs() < TLE_PARSE_TOL,
+            (original.mean_anomaly_deg - exported.mean_anomaly_deg).abs() < TLE_PARSE_TOL,
             "{label}: mean anomaly"
         );
         assert!(
-            (original.mean_motion - exported.mean_motion).abs() < TLE_PARSE_TOL,
+            (original.mean_motion_rev_per_day - exported.mean_motion_rev_per_day).abs()
+                < TLE_PARSE_TOL,
             "{label}: mean motion"
         );
         assert_eq!(
             original.revolution_number_at_epoch, exported.revolution_number_at_epoch,
             "{label}: revolution_number_at_epoch"
         );
+    }
+
+    /// Read a test fixture file into a string
+    ///
+    /// Fixtures are parsed with the string parsers so these tests also run
+    /// without the `std` feature.
+    ///
+    /// # Arguments
+    /// * `path` - Fixture path relative to the crate root
+    ///
+    /// # Returns
+    /// * `String` - The fixture contents
+    ///
+    /// # Panics
+    /// * If the file cannot be read
+    fn read_fixture(path: &str) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|err| panic!("could not read {path}: {err}"))
     }
 
     /// Create the export directory and return a path inside it
@@ -4447,6 +5010,7 @@ mod tests {
     ///
     /// # Panics
     /// * If the directory cannot be created or the path is not valid UTF-8
+    #[cfg(feature = "std")]
     fn export_test_path(file_name: &str) -> String {
         let dir = std::path::Path::new("test/export");
         std::fs::create_dir_all(dir).expect("could not create test/export");
@@ -4463,7 +5027,7 @@ mod tests {
     #[test]
     fn test_omm_kvn_export_empty() {
         // An empty slice should produce an empty KVN string
-        let exported = to_omm_kvn_string(&[]);
+        let exported = to_omm_kvn_string(&[]).unwrap();
         assert_eq!(exported, "");
     }
 
@@ -4474,9 +5038,9 @@ mod tests {
     #[test]
     fn test_omm_kvn_export_string_roundtrip() {
         // Parse the KVN test file, export, and parse the export
-        let original = from_omm_kvn_file("test/omm_parsing_cases.txt")
+        let original = from_omm_kvn_string(&read_fixture("test/omm_parsing_cases.txt"))
             .expect("could not parse test/omm_parsing_cases.txt");
-        let exported = to_omm_kvn_string(&original);
+        let exported = to_omm_kvn_string(&original).unwrap();
         let reparsed = from_omm_kvn_string(&exported).unwrap();
 
         assert_eq!(original.len(), reparsed.len());
@@ -4489,10 +5053,11 @@ mod tests {
     ///
     /// # Panics
     /// * If the file cannot be written or a field differs
+    #[cfg(feature = "std")]
     #[test]
     fn test_omm_kvn_export_file_roundtrip() {
         // Parse the KVN test file and write it back out
-        let original = from_omm_kvn_file("test/omm_parsing_cases.txt")
+        let original = from_omm_kvn_string(&read_fixture("test/omm_parsing_cases.txt"))
             .expect("could not parse test/omm_parsing_cases.txt");
         let out_path = export_test_path("omm_kvn.txt");
         to_omm_kvn_file(&original, &out_path).expect("could not write exported KVN file");
@@ -4514,7 +5079,7 @@ mod tests {
     #[test]
     fn test_omm_xml_export_empty() {
         // An empty slice should produce an NDM document with no OMM records
-        let exported = to_omm_xml_string(&[]);
+        let exported = to_omm_xml_string(&[]).unwrap();
         let reparsed = from_omm_xml_string(&exported).unwrap();
         assert!(reparsed.is_empty());
     }
@@ -4527,9 +5092,9 @@ mod tests {
     #[test]
     fn test_omm_xml_export_string_roundtrip() {
         // Parse the XML test file, export, and parse the export
-        let original = from_omm_xml_file("test/omm_parsing_cases.xml")
+        let original = from_omm_xml_string(&read_fixture("test/omm_parsing_cases.xml"))
             .expect("could not parse test/omm_parsing_cases.xml");
-        let exported = to_omm_xml_string(&original);
+        let exported = to_omm_xml_string(&original).unwrap();
         let reparsed = from_omm_xml_string(&exported).unwrap();
 
         assert_eq!(original.len(), reparsed.len());
@@ -4542,11 +5107,11 @@ mod tests {
     ///
     /// # Panics
     /// * If the file cannot be written or a field differs
-    #[cfg(feature = "xml")]
+    #[cfg(all(feature = "xml", feature = "std"))]
     #[test]
     fn test_omm_xml_export_file_roundtrip() {
         // Parse the XML test file and write it back out
-        let original = from_omm_xml_file("test/omm_parsing_cases.xml")
+        let original = from_omm_xml_string(&read_fixture("test/omm_parsing_cases.xml"))
             .expect("could not parse test/omm_parsing_cases.xml");
         let out_path = export_test_path("omm_xml.xml");
         to_omm_xml_file(&original, &out_path).expect("could not write exported XML file");
@@ -4568,7 +5133,7 @@ mod tests {
     #[test]
     fn test_omm_json_export_empty() {
         // An empty slice should produce an empty JSON array
-        let exported = to_omm_json_string(&[]);
+        let exported = to_omm_json_string(&[]).unwrap();
         let reparsed = from_omm_json_string(&exported).unwrap();
         assert!(reparsed.is_empty());
     }
@@ -4581,9 +5146,9 @@ mod tests {
     #[test]
     fn test_omm_json_export_string_roundtrip() {
         // Parse the JSON test file, export, and parse the export
-        let original = from_omm_json_file("test/omm_parsing_cases.json")
+        let original = from_omm_json_string(&read_fixture("test/omm_parsing_cases.json"))
             .expect("could not parse test/omm_parsing_cases.json");
-        let exported = to_omm_json_string(&original);
+        let exported = to_omm_json_string(&original).unwrap();
         let reparsed = from_omm_json_string(&exported).unwrap();
 
         assert_eq!(original.len(), reparsed.len());
@@ -4596,11 +5161,11 @@ mod tests {
     ///
     /// # Panics
     /// * If the file cannot be written or a field differs
-    #[cfg(feature = "json")]
+    #[cfg(all(feature = "json", feature = "std"))]
     #[test]
     fn test_omm_json_export_file_roundtrip() {
         // Parse the JSON test file and write it back out
-        let original = from_omm_json_file("test/omm_parsing_cases.json")
+        let original = from_omm_json_string(&read_fixture("test/omm_parsing_cases.json"))
             .expect("could not parse test/omm_parsing_cases.json");
         let out_path = export_test_path("omm_json.json");
         to_omm_json_file(&original, &out_path).expect("could not write exported JSON file");
@@ -4622,7 +5187,7 @@ mod tests {
     #[test]
     fn test_omm_csv_export_empty() {
         // An empty slice should produce a header-only CSV
-        let exported = to_omm_csv_string(&[]);
+        let exported = to_omm_csv_string(&[]).unwrap();
         let reparsed = from_omm_csv_string(&exported).unwrap();
         assert!(reparsed.is_empty());
     }
@@ -4637,7 +5202,7 @@ mod tests {
         // Parse the CSV test file, export, and parse the export
         let original = from_omm_csv_file("test/omm_parsing_cases.csv")
             .expect("could not parse test/omm_parsing_cases.csv");
-        let exported = to_omm_csv_string(&original);
+        let exported = to_omm_csv_string(&original).unwrap();
         let reparsed = from_omm_csv_string(&exported).unwrap();
 
         assert_eq!(original.len(), reparsed.len());
@@ -4686,7 +5251,7 @@ mod tests {
     #[test]
     fn test_tle_export_string_roundtrip() {
         // Parse the TLE test file, export, and parse the export
-        let original = from_tle_file("test/tle_parsing_cases.txt")
+        let original = from_tle_string(&read_fixture("test/tle_parsing_cases.txt"))
             .expect("could not read test/tle_parsing_cases.txt");
         let exported = to_tle_string(&original).expect("TLE export should succeed");
         let reparsed = from_tle_string(&exported).expect("exported TLE string should parse");
@@ -4701,10 +5266,11 @@ mod tests {
     ///
     /// # Panics
     /// * If the file cannot be written or a field differs
+    #[cfg(feature = "std")]
     #[test]
     fn test_tle_export_file_roundtrip() {
         // Parse the TLE test file and write it back out
-        let original = from_tle_file("test/tle_parsing_cases.txt")
+        let original = from_tle_string(&read_fixture("test/tle_parsing_cases.txt"))
             .expect("could not read test/tle_parsing_cases.txt");
         let out_path = export_test_path("tle.txt");
         to_tle_file(&original, &out_path).expect("TLE file export should succeed");
@@ -4728,7 +5294,7 @@ mod tests {
     #[test]
     fn test_tle_export_line_format() {
         // Exported data lines must be 69 characters and pass the checksum
-        let original = from_tle_file("test/tle_parsing_cases.txt")
+        let original = from_tle_string(&read_fixture("test/tle_parsing_cases.txt"))
             .expect("could not read test/tle_parsing_cases.txt");
         let exported = to_tle_string(&original).expect("TLE export should succeed");
 
@@ -4739,6 +5305,182 @@ mod tests {
             } else {
                 assert!(!line.is_empty() && line.len() <= 24, "TLE name: {line}");
             }
+        }
+    }
+
+    /// Read a 3-line TLE whose name starts with a 1
+    ///
+    /// # Panics
+    /// * If the name is dropped or the entry is read as a 2-line TLE
+    #[test]
+    fn test_tle_name_starting_with_one() {
+        let tle = "\
+1KUNS-PF
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+";
+        let sgp4s = from_tle_string(tle).expect("TLE should parse");
+        assert_eq!(sgp4s.len(), 1);
+        assert_eq!(sgp4s[0].gp.common_name, "1KUNS-PF");
+
+        // The name survives a write and read back
+        let reparsed = from_tle_string(&to_tle_string(&sgp4s).expect("TLE should be written"))
+            .expect("written TLE should parse");
+        assert_eq!(reparsed[0].gp.common_name, "1KUNS-PF");
+    }
+
+    /// Check TLE field strictness
+    ///
+    /// Alpha-5 catalogs need four digits, years, element set numbers and
+    /// revolution numbers must be digits, assumed-decimal fields keep their
+    /// column positions, sign columns take only a space, + or -, ndot must
+    /// stay finite once doubled, and a space-signed exponent is accepted.
+    ///
+    /// # Panics
+    /// * If a malformed field is accepted or a valid one is rejected or misread
+    #[test]
+    fn test_tle_field_strictness() {
+        let line1 = "1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921";
+        let line2 = "2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537";
+
+        // Replace columns of a data line and fix its checksum
+        let edit = |line: &str, start: usize, text: &str| {
+            let mut edited = line[..68].to_string();
+            edited.replace_range(start..start + text.len(), text);
+            tle_line_with_checksum(&edited).expect("edited line should be 68 characters")
+        };
+        let parse = |l1: &str, l2: &str| from_tle_lines(l1, l2, None);
+
+        // Malformed catalogs, years and sign columns are rejected
+        assert_eq!(parse_tle_catalog("A-001"), None);
+        assert_eq!(parse_tle_catalog("   A1"), None);
+        assert_eq!(parse_tle_catalog("A0001"), Some(100001));
+        assert!(matches!(
+            parse(&edit(line1, 9, "-5067A"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 18, "-8"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 53, "x11606-4"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(line1, &edit(line2, 26, "1e-5   ")),
+            Err(GpError::InvalidTleLine2)
+        ));
+        assert!(matches!(
+            parse(&edit(line1, 33, "       NaN"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+
+        // A finite ndot that overflows when doubled is rejected
+        assert!(matches!(
+            parse(&edit(line1, 33, "     1e308"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+
+        // Signed element set and revolution numbers are rejected
+        assert!(matches!(
+            parse(&edit(line1, 64, " -92"), line2),
+            Err(GpError::InvalidTleLine1)
+        ));
+        assert!(matches!(
+            parse(line1, &edit(line2, 63, "-3537")),
+            Err(GpError::InvalidTleLine2)
+        ));
+
+        // A leading space in an assumed-decimal field is a zero
+        let sgp4 = parse(line1, &edit(line2, 26, " 006703")).expect("spaced eccentricity");
+        assert_eq!(sgp4.gp.eccentricity, 0.0006703);
+
+        // A space-signed exponent is positive
+        let sgp4 = parse(&edit(line1, 53, " 11606 0"), line2).expect("space-signed exponent");
+        assert!((sgp4.gp.bstar - 0.11606).abs() < 1e-15);
+    }
+
+    /// Round TLE epochs onto the 1e-8 day grid before writing
+    ///
+    /// # Panics
+    /// * If a year-end or leap-second epoch is written as an unparsable day, or
+    ///   an epoch that rounds into 2057 is accepted
+    #[test]
+    fn test_format_tle_epoch_rounding() {
+        let at = |year, second| DateTime {
+            year,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second,
+            timezone: Timezone::UTC,
+        };
+        assert_eq!(
+            format_tle_epoch(&at(2023, 59.999999)).unwrap(),
+            "24001.00000000"
+        );
+        assert_eq!(
+            format_tle_epoch(&at(2024, 59.999999)).unwrap(),
+            "25001.00000000"
+        );
+        assert_eq!(format_tle_epoch(&at(2023, 60.5)).unwrap(), "24001.00000579");
+        assert_eq!(format_tle_epoch(&at(2023, 59.0)).unwrap(), "23365.99998843");
+        assert_eq!(
+            format_tle_epoch(&at(2056, 59.999999)),
+            Err(GpError::InvalidTLEDateTime)
+        );
+    }
+
+    /// Clamp TLE exponential fields that do not fit one exponent digit
+    ///
+    /// # Panics
+    /// * If a huge or tiny value is written as anything but the clamped field
+    #[test]
+    fn test_format_tle_exp_clamp() {
+        assert_eq!(format_tle_exp(-1.1606e-5), "-11606-4");
+        assert_eq!(format_tle_exp(1e308), " 99999+9");
+        assert_eq!(format_tle_exp(-1e20), "-99999+9");
+        assert_eq!(format_tle_exp(1e-320), " 00000+0");
+    }
+
+    /// Parse KVN text with leading COMMENT lines and bracketed names
+    ///
+    /// # Panics
+    /// * If a leading comment breaks parsing, a name loses its brackets, or
+    ///   an overflowing derivative is accepted
+    #[test]
+    fn test_omm_kvn_comments_and_brackets() {
+        let sgp4s = from_tle_string(
+            "\
+NOAA 19 [+]
+1 25544U 98067A   08264.51782528 -.00002182 -00100-2 -11606-4 0  2921
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
+",
+        )
+        .expect("TLE should parse");
+        let kvn = format!(
+            "COMMENT leading comment\n{}",
+            to_omm_kvn_string(&sgp4s).expect("KVN should be written")
+        );
+        let parsed = from_omm_kvn_string(&kvn).expect("KVN with a leading comment");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].gp.common_name, "NOAA 19 [+]");
+
+        // Numeric fields still accept trailing units
+        let motion: f64 = omm_typed_value(Some("15.5 [rev/day]".to_string()), "MEAN_MOTION")
+            .expect("units are stripped");
+        assert_eq!(motion, 15.5);
+
+        // A finite derivative that overflows when scaled is rejected
+        for (key, value) in [("MEAN_MOTION_DOT", "1e308"), ("MEAN_MOTION_DDOT", "5e307")] {
+            let original = kvn
+                .lines()
+                .find(|l| l.starts_with(key) && l[key.len()..].starts_with([' ', '=']))
+                .expect("field is written");
+            let edited = kvn.replace(original, &format!("{key} = {value}"));
+            assert_eq!(from_omm_kvn_string(&edited), Err(GpError::InvalidOmmField));
         }
     }
 
@@ -4754,11 +5496,18 @@ mod tests {
         let lines: [&str; 0] = [];
 
         // Parse missing fields
-        let name: String = kvn_parse(&lines, "OBJECT_NAME").unwrap();
-        let catalog: i32 = kvn_parse(&lines, "NORAD_CAT_ID").unwrap();
-        let rev: i64 = kvn_parse(&lines, "REV_AT_EPOCH").unwrap();
-        let motion: f64 = kvn_parse(&lines, "MEAN_MOTION").unwrap();
-        let class: char = kvn_parse(&lines, "CLASSIFICATION_TYPE").unwrap();
+        let name: String =
+            omm_typed_value(kvn_lookup(&lines, "OBJECT_NAME"), "OBJECT_NAME").unwrap();
+        let catalog: i32 =
+            omm_typed_value(kvn_lookup(&lines, "NORAD_CAT_ID"), "NORAD_CAT_ID").unwrap();
+        let rev: i64 = omm_typed_value(kvn_lookup(&lines, "REV_AT_EPOCH"), "REV_AT_EPOCH").unwrap();
+        let motion: f64 =
+            omm_typed_value(kvn_lookup(&lines, "MEAN_MOTION"), "MEAN_MOTION").unwrap();
+        let class: char = omm_typed_value(
+            kvn_lookup(&lines, "CLASSIFICATION_TYPE"),
+            "CLASSIFICATION_TYPE",
+        )
+        .unwrap();
 
         // Assert numeric fields default to 0, strings to empty, classification to U
         assert_eq!(name, "");

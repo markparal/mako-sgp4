@@ -4,10 +4,12 @@
 // ------------------
 // External Libraries
 // ------------------
+use core::fmt;
 
 // ------------------
 // Internal Libraries
 // ------------------
+use crate::math::{floor, round};
 
 // -------
 // Structs
@@ -37,8 +39,6 @@
 /// assert_eq!(datetime.year, 2000);
 /// assert_eq!(datetime.timezone, Timezone::UTC);
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, PartialEq, Copy)]
 pub struct DateTime {
     /// The year
@@ -75,32 +75,34 @@ pub struct DateTime {
 /// ```rust
 /// use mako_sgp4::time::{DateError, DateTime, Timezone, utc2jday};
 ///
-/// // Julian conversion requires UTC
+/// // Julian conversion requires a Gregorian date
 /// let datetime = DateTime {
-///     year: 2000,
+///     year: 1500,
 ///     month: 1,
 ///     day: 1,
 ///     hour: 12,
 ///     minute: 0,
 ///     second: 0.0,
-///     timezone: Timezone::UT1,
+///     timezone: Timezone::UTC,
 /// };
 ///
-/// // Assert the non-UTC error
+/// // Assert the pre-Gregorian error
 /// let err = utc2jday(&datetime).unwrap_err();
-/// assert_eq!(err, DateError::DateNotUTC);
+/// assert_eq!(err, DateError::DateTooEarly);
 /// ```
-///
-/// # References
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DateError {
-    /// The provided date is before October 10th, 1582 (Gregorian calendar adoption)
+    /// The provided date is before October 15th, 1582 (Gregorian calendar adoption)
     DateTooEarly,
 
     /// The day of year is invalid (less than 1 or greater than 365/366)
     InvalidDayOfYear,
 
     /// The datetime is not in UTC
+    ///
+    /// Not returned while UTC is the only [`Timezone`]. Kept for time scales
+    /// that may be added later.
     DateNotUTC,
 
     /// The month is outside 1-12 or the day is outside the days in that month
@@ -120,14 +122,11 @@ pub enum DateError {
 ///
 /// // UTC is the default and the time scale used by GP / SGP4
 /// let tz_utc = Timezone::UTC;
-/// let tz_ut1 = Timezone::UT1;
 ///
 /// assert_eq!(tz_utc, Timezone::default());
-/// assert_ne!(tz_utc, tz_ut1);
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Timezone {
     /// Coordinated Universal Time (UTC)
     ///
@@ -135,22 +134,45 @@ pub enum Timezone {
     /// It is within about 1 second of mean solar time at 0 deg longitude.
     #[default]
     UTC,
-
-    /// Universal Time 1 (UT1)
-    ///
-    /// UT1 is a form of Universal Time that is directly related to the rotation of the Earth.
-    /// It is based on the Earth's rotation and is used in astronomical calculations.
-    /// UT1 differs from UTC by up to 0.9 seconds due to variations in Earth's rotation.
-    UT1,
 }
 
 // ------
 // Traits
 // ------
 
+/// Human-readable [`DateError`] messages
+///
+/// Messages start lowercase and have no trailing period, so they compose
+/// into longer messages.
+impl fmt::Display for DateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DateError::DateTooEarly => f.write_str("the provided date is before October 15th, 1582 (Gregorian calendar adoption)"),
+            DateError::InvalidDayOfYear => f.write_str("the day of year is invalid (less than 1 or greater than 365/366)"),
+            DateError::DateNotUTC => f.write_str("the datetime is not in UTC"),
+            DateError::InvalidCalendarDate => f.write_str("the month is outside 1-12 or the day is outside the days in that month"),
+            DateError::InvalidTimeOfDay => f.write_str("the hour, minute, or second is outside its range (0-23, 0-59, 0.0 to less than 61.0)"),
+        }
+    }
+}
+
+/// [`DateError`] is a standard error, usable with `?` into `Box<dyn Error>`
+impl core::error::Error for DateError {}
+
 // ---------
 // Constants
 // ---------
+
+/// Length of one TLE epoch tick \[microseconds\]
+///
+/// A TLE epoch has eight decimals of a day, so one tick is 1e-8 day, which is
+/// exactly 864 microseconds.
+pub(crate) const TLE_TICK_MICROS: i64 = 864;
+
+/// Number of TLE epoch ticks in a day
+///
+/// 86,400,000,000 microseconds divided by [`TLE_TICK_MICROS`].
+const TLE_TICKS_PER_DAY: i64 = 100_000_000;
 
 // ---------
 // Functions
@@ -235,7 +257,7 @@ fn is_leap_year(year: i32) -> bool {
 ///
 /// # Returns
 /// * `days` - The number of days in the month, or 0 if the month is out of range
-fn days_in_month(year: i32, month: i32) -> i32 {
+pub(crate) fn days_in_month(year: i32, month: i32) -> i32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -245,21 +267,116 @@ fn days_in_month(year: i32, month: i32) -> i32 {
     }
 }
 
+/// Round a datetime's seconds to whole microseconds, carrying into the larger fields
+///
+/// A second that rounds up to 60 (or to 61 inside a leap second) becomes
+/// second 0 of the next minute, carrying into the hour, day, month, and year
+/// as needed. Leap seconds that do not round up are kept as second 60.
+///
+/// # Arguments
+/// * `datetime` - A datetime that passes [`validate_datetime`]
+///
+/// # Returns
+/// * `Some((DateTime, i64))` - The datetime with `second` set to its whole seconds, and the microseconds within that second
+/// * `None` - If carrying would overflow the year
+pub(crate) fn round_to_microseconds(datetime: &DateTime) -> Option<(DateTime, i64)> {
+    let mut rounded = *datetime;
+
+    // A leap second runs to 61 seconds, any other minute to 60
+    let minute_micros: i64 = if datetime.second >= 60.0 {
+        61_000_000
+    } else {
+        60_000_000
+    };
+    let mut micros = round(datetime.second * 1e6) as i64;
+
+    // Carry a rounded-up minute into the larger fields
+    if micros >= minute_micros {
+        micros -= minute_micros;
+        rounded.minute += 1;
+        if rounded.minute == 60 {
+            rounded.minute = 0;
+            rounded.hour += 1;
+        }
+        if rounded.hour == 24 {
+            rounded.hour = 0;
+            rounded.day += 1;
+        }
+        if rounded.day > days_in_month(rounded.year, rounded.month) {
+            rounded.day = 1;
+            rounded.month += 1;
+        }
+        if rounded.month == 13 {
+            rounded.month = 1;
+            rounded.year = rounded.year.checked_add(1)?;
+        }
+    }
+
+    rounded.second = (micros / 1_000_000) as f64;
+    Some((rounded, micros % 1_000_000))
+}
+
+/// Round a datetime to the nearest TLE epoch tick
+///
+/// A TLE stores its epoch as a day of year with eight decimals, so its grid is
+/// 1e-8 day, exactly 864 microseconds. The seconds are first rounded to whole
+/// microseconds, then the time of day to the nearest tick, half a tick
+/// rounding up. A time that rounds up to midnight becomes 00:00:00 of the next
+/// day, carrying into the month and year as needed. A leap second is treated
+/// as part of the day it ends, so 23:59:60 rounds into the next day.
+///
+/// # Arguments
+/// * `datetime` - A datetime that passes [`validate_datetime`]
+///
+/// # Returns
+/// * `Some(DateTime)` - The datetime on the TLE grid, at most 432.5 microseconds away
+/// * `None` - If carrying would overflow the year
+pub(crate) fn round_to_tle_epoch(datetime: &DateTime) -> Option<DateTime> {
+    // Microseconds into the day, then the nearest tick of 864 microseconds
+    let micros_of_day = (datetime.hour as i64 * 3600 + datetime.minute as i64 * 60) * 1_000_000
+        + round(datetime.second * 1e6) as i64;
+    let ticks = (micros_of_day + TLE_TICK_MICROS / 2) / TLE_TICK_MICROS;
+
+    // A full day of ticks carries into the next day
+    let mut rounded = *datetime;
+    let ticks_in_day = if ticks >= TLE_TICKS_PER_DAY {
+        rounded.day += 1;
+        if rounded.day > days_in_month(rounded.year, rounded.month) {
+            rounded.day = 1;
+            rounded.month += 1;
+        }
+        if rounded.month == 13 {
+            rounded.month = 1;
+            rounded.year = rounded.year.checked_add(1)?;
+        }
+        ticks - TLE_TICKS_PER_DAY
+    } else {
+        ticks
+    };
+
+    // Split the rounded time of day back into hours, minutes and seconds
+    let micros = ticks_in_day * TLE_TICK_MICROS;
+    rounded.hour = (micros / 3_600_000_000) as i32;
+    rounded.minute = (micros % 3_600_000_000 / 60_000_000) as i32;
+    rounded.second = (micros % 60_000_000) as f64 / 1e6;
+    Some(rounded)
+}
+
 /// Convert a datetime in UTC to Julian date (JD) format.
 ///
 /// The Julian date is a continuous count of days since 4713-01-01 12:00:00 BCE (Julian calendar).
-/// This function converts a UTC datetime to Julian date format, valid for any date after
-/// October 10th, 1582 (Gregorian calendar adoption).
+/// This function converts a UTC datetime to Julian date format, valid for any date on or after
+/// October 15th, 1582 (Gregorian calendar adoption).
 ///
 /// # Arguments
 /// * `utc_datetime` - The datetime as a [`DateTime`] structure (in UTC)
 ///
 /// # Returns
-/// * `Ok((jd, jdfrac))` - Julian day (integer part) and day fraction
+/// * `Ok((jd, jdfrac))` - Julian date of the preceding 0h UTC (ending in .5) and the fraction of the UTC day
 /// * `Err(DateError)` - If the datetime is invalid for conversion
 ///
 /// # Errors
-/// * `DateError::DateTooEarly` - If the date is before October 10th, 1582
+/// * `DateError::DateTooEarly` - If the date is before October 15th, 1582
 /// * `DateError::DateNotUTC` - If the datetime is not in UTC
 /// * `DateError::InvalidCalendarDate` - If the month or day is out of range
 /// * `DateError::InvalidTimeOfDay` - If the hour, minute, or second is out of range
@@ -280,7 +397,7 @@ fn days_in_month(year: i32, month: i32) -> i32 {
 ///     timezone: Timezone::UTC,
 /// };
 ///
-/// // Convert to Julian date (integer day and day fraction)
+/// // Convert to Julian date (JD at the preceding 0h UTC and the day fraction)
 /// let (jd, jdfrac) = utc2jday(&datetime).unwrap();
 ///
 /// // Assert JD 2451545.0
@@ -292,27 +409,17 @@ fn days_in_month(year: i32, month: i32) -> i32 {
 /// - [Fundamentals of Astrodynamics and Applications by Vallado et al](https://celestrak.org/software/vallado-sw.php)
 /// - [Satellite Orbits by Montenbruck et al](https://link.springer.com/book/10.1007/978-3-642-58351-3)
 pub fn utc2jday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
-    // Calculate the MJD
     let (mjd, mjdfrac) = utc2mjday(utc_datetime)?;
 
-    // Modify MJD to be JD
-    let mut jd: f64 = mjd + 2400000.5;
-    let mut jdfrac: f64 = mjdfrac;
-
-    // Make JD whole
-    if !(0.0..1.0).contains(&jdfrac) {
-        jd += jdfrac.floor();
-        jdfrac = jdfrac - jdfrac.floor();
-    }
-
-    Ok((jd, jdfrac))
+    // JD = MJD + 2400000.5; the half day stays in jd, as in Vallado's jday
+    Ok((mjd + 2400000.5, mjdfrac))
 }
 
 /// Convert a datetime in UTC to Modified Julian date (MJD) format.
 ///
 /// The Modified Julian date is a continuous count of days since 1858-11-17 00:00:00 CE.
 /// MJD is related to Julian Date (JD) by: MJD = JD - 2400000.5
-/// This function is valid for any date after October 10th, 1582 (Gregorian calendar adoption).
+/// This function is valid for any date on or after October 15th, 1582 (Gregorian calendar adoption).
 ///
 /// # Arguments
 /// * `utc_datetime` - The datetime as a [`DateTime`] structure (in UTC)
@@ -322,7 +429,7 @@ pub fn utc2jday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
 /// * `Err(DateError)` - If the datetime is invalid for conversion
 ///
 /// # Errors
-/// * `DateError::DateTooEarly` - If the date is before October 10th, 1582
+/// * `DateError::DateTooEarly` - If the date is before October 15th, 1582
 /// * `DateError::DateNotUTC` - If the datetime is not in UTC
 /// * `DateError::InvalidCalendarDate` - If the month or day is out of range
 /// * `DateError::InvalidTimeOfDay` - If the hour, minute, or second is out of range
@@ -363,15 +470,14 @@ pub fn utc2mjday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
     // Verify calendar and clock fields are in range
     validate_datetime(utc_datetime)?;
 
-    // Verify date is after Oct 10th, 1582
+    // Verify date is on or after Oct 15th, 1582
     if utc_datetime.year < 1582
         || (utc_datetime.year == 1582 && utc_datetime.month < 10)
-        || (utc_datetime.year == 1582 && utc_datetime.month == 10 && utc_datetime.day < 10)
+        || (utc_datetime.year == 1582 && utc_datetime.month == 10 && utc_datetime.day < 15)
     {
         return Err(DateError::DateTooEarly);
     }
 
-    // Cast inputs as f64
     let year = utc_datetime.year as f64;
     let month = utc_datetime.month as f64;
     let day = utc_datetime.day as f64;
@@ -390,18 +496,17 @@ pub fn utc2mjday(utc_datetime: &DateTime) -> Result<(f64, f64), DateError> {
         month_leap = month;
     }
 
-    // Account for leap days with B auxilary quantity
-    let b_leap: f64 =
-        (year_leap / 400.).floor() - (year_leap / 100.).floor() + (year_leap / 4.).floor();
+    // Account for leap days with B auxiliary quantity
+    let b_leap: f64 = floor(year_leap / 400.) - floor(year_leap / 100.) + floor(year_leap / 4.);
 
     // Calculate the modified Julian date
-    let mut mjd = 365. * year_leap - 679004. + b_leap + (30.6001 * (month_leap + 1.)).floor() + day;
+    let mut mjd = 365. * year_leap - 679004. + b_leap + floor(30.6001 * (month_leap + 1.)) + day;
     let mut mjdfrac = (second + minute * 60. + hour * 3600.) / 86400.;
 
     // Validate mjdfrac
     if !(0.0..1.0).contains(&mjdfrac) {
-        mjd += mjdfrac.floor();
-        mjdfrac = mjdfrac - mjdfrac.floor();
+        mjd += floor(mjdfrac);
+        mjdfrac = mjdfrac - floor(mjdfrac);
     }
 
     Ok((mjd, mjdfrac))
@@ -447,7 +552,6 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
         return Err(DateError::InvalidDayOfYear);
     }
 
-    // Check for leap year
     let is_leap = is_leap_year(year);
 
     // Days per month (non-leap year)
@@ -456,8 +560,7 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
     // Adjust February for leap year
     let max_days = if is_leap { 366 } else { 365 };
 
-    // Extract integer and fractional parts
-    let day_int = dayofyr.floor() as i32;
+    let day_int = floor(dayofyr) as i32;
 
     // Validate day of year doesn't exceed days in year (check integer part)
     if day_int > max_days {
@@ -487,9 +590,9 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
 
     // Convert fractional day to hours, minutes, seconds
     let total_seconds = day_frac * 86400.0;
-    let hour = (total_seconds / 3600.0).floor() as i32;
+    let hour = floor(total_seconds / 3600.0) as i32;
     let remaining_seconds = total_seconds - (hour as f64 * 3600.0);
-    let minute = (remaining_seconds / 60.0).floor() as i32;
+    let minute = floor(remaining_seconds / 60.0) as i32;
     let second = remaining_seconds - (minute as f64 * 60.0);
 
     // Protect against rounding errors and handle overflow
@@ -536,7 +639,6 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
         final_year += 1;
     }
 
-    // Store as DateTime
     let datetime = DateTime {
         year: final_year,
         month: final_month,
@@ -557,6 +659,169 @@ pub fn dayofyr2utc(year: i32, dayofyr: f64) -> Result<DateTime, DateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A UTC time from its fields
+    ///
+    /// # Arguments
+    /// * `year` - The year
+    /// * `month` - The month, 1 to 12
+    /// * `day` - The day of the month
+    /// * `hour` - The hour
+    /// * `minute` - The minute
+    /// * `second` - The second, with its fraction
+    ///
+    /// # Returns
+    /// * `datetime` - The time, not validated
+    fn dt(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: f64) -> DateTime {
+        DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            timezone: Timezone::UTC,
+        }
+    }
+
+    /// Round seconds to microseconds and carry a rounded-up minute
+    ///
+    /// # Panics
+    /// * If a carried field or the microseconds differ from the expected value
+    #[test]
+    fn test_round_to_microseconds() {
+        let cases = [
+            // No carry
+            (
+                dt(2008, 9, 20, 12, 25, 40.104192),
+                (2008, 9, 20, 12, 25, 40.0),
+                104_192,
+            ),
+            // Minute, day, month, leap-day, and year carries
+            (
+                dt(2008, 9, 20, 12, 25, 59.9999999),
+                (2008, 9, 20, 12, 26, 0.0),
+                0,
+            ),
+            (
+                dt(2008, 9, 20, 23, 59, 59.9999999),
+                (2008, 9, 21, 0, 0, 0.0),
+                0,
+            ),
+            (
+                dt(2009, 2, 28, 23, 59, 59.9999999),
+                (2009, 3, 1, 0, 0, 0.0),
+                0,
+            ),
+            (
+                dt(2008, 2, 28, 23, 59, 59.9999999),
+                (2008, 2, 29, 0, 0, 0.0),
+                0,
+            ),
+            (
+                dt(2008, 12, 31, 23, 59, 59.9999999),
+                (2009, 1, 1, 0, 0, 0.0),
+                0,
+            ),
+            // Leap seconds stay as second 60 unless they round up
+            (
+                dt(2016, 12, 31, 23, 59, 60.5),
+                (2016, 12, 31, 23, 59, 60.0),
+                500_000,
+            ),
+            (
+                dt(2016, 12, 31, 23, 59, 60.9999999),
+                (2017, 1, 1, 0, 0, 0.0),
+                0,
+            ),
+        ];
+        for (input, (year, month, day, hour, minute, second), micros) in cases {
+            let (rounded, rounded_micros) =
+                round_to_microseconds(&input).expect("year should not overflow");
+            assert_eq!(
+                (
+                    rounded.year,
+                    rounded.month,
+                    rounded.day,
+                    rounded.hour,
+                    rounded.minute,
+                    rounded.second
+                ),
+                (year, month, day, hour, minute, second),
+                "{input:?}"
+            );
+            assert_eq!(rounded_micros, micros, "{input:?}");
+        }
+
+        // Carrying past the last representable year is rejected
+        assert!(round_to_microseconds(&dt(i32::MAX, 12, 31, 23, 59, 59.9999999)).is_none());
+    }
+
+    /// Round to the TLE epoch grid of 1e-8 day and carry a rounded-up day
+    ///
+    /// # Panics
+    /// * If a rounded field differs from the expected value, the result is
+    ///   off the grid, or it moves by more than half a tick
+    #[test]
+    fn test_round_to_tle_epoch() {
+        use crate::math::abs;
+        let cases = [
+            // On the grid already: tick 50,000,000 is noon
+            (dt(2024, 3, 1, 12, 0, 0.0), (2024, 3, 1, 12, 0, 0.0)),
+            // 431 microseconds rounds down, 432 (half a tick) rounds up
+            (dt(2024, 3, 1, 12, 0, 0.000431), (2024, 3, 1, 12, 0, 0.0)),
+            (
+                dt(2024, 3, 1, 12, 0, 0.000432),
+                (2024, 3, 1, 12, 0, 0.000864),
+            ),
+            // Day, month, leap-day and year carries
+            (dt(2024, 3, 1, 23, 59, 59.9996), (2024, 3, 2, 0, 0, 0.0)),
+            (dt(2023, 2, 28, 23, 59, 59.9996), (2023, 3, 1, 0, 0, 0.0)),
+            (dt(2024, 2, 28, 23, 59, 59.9996), (2024, 2, 29, 0, 0, 0.0)),
+            (dt(2024, 12, 31, 23, 59, 59.9996), (2025, 1, 1, 0, 0, 0.0)),
+            // A leap second can't be written as a TLE epoch and rounds into the next day
+            (dt(2016, 12, 31, 23, 59, 60.5), (2017, 1, 1, 0, 0, 0.500256)),
+        ];
+        for (input, (year, month, day, hour, minute, second)) in cases {
+            let rounded = round_to_tle_epoch(&input).expect("year should not overflow");
+            assert_eq!(
+                (
+                    rounded.year,
+                    rounded.month,
+                    rounded.day,
+                    rounded.hour,
+                    rounded.minute
+                ),
+                (year, month, day, hour, minute),
+                "{input:?}"
+            );
+            assert!(
+                abs(rounded.second - second) < 1e-9,
+                "{input:?}: second {}",
+                rounded.second
+            );
+        }
+
+        // Arbitrary times land on the grid, within half a tick of the input
+        for k in 0..1000 {
+            // Seconds from 0.000123 to 59.64, all valid
+            let second = (k as f64) * 0.0597 + 0.000_123;
+            let input = dt(2025, 7, 4, 6, 30, second);
+            let rounded = round_to_tle_epoch(&input).expect("no overflow");
+            let (jd_in, frac_in) = utc2jday(&input).unwrap();
+            let (jd_out, frac_out) = utc2jday(&rounded).unwrap();
+            let shift = ((jd_out - jd_in) + (frac_out - frac_in)) * 86400.0;
+            assert!(abs(shift) <= 432.5e-6, "second {second}: moved {shift} s");
+            let ticks = frac_out * 1e8;
+            assert!(
+                abs(ticks - round(ticks)) < 1e-5,
+                "second {second}: {ticks} ticks"
+            );
+        }
+
+        // Carrying past the last representable year is rejected
+        assert!(round_to_tle_epoch(&dt(i32::MAX, 12, 31, 23, 59, 59.9999)).is_none());
+    }
 
     /// Validate calendar and clock ranges
     ///
@@ -674,8 +939,8 @@ mod tests {
 
     /// Convert known UTC datetimes to Julian dates
     ///
-    /// Covers a 20th century date, a 21st century date, the year 2000, a date
-    /// before Gregorian adoption, and a non-UTC timezone.
+    /// Covers a 20th century date, a 21st century date, the year 2000 and
+    /// the day before Gregorian adoption.
     ///
     /// # Panics
     /// * If a conversion misses the expected Julian date or the expected error
@@ -744,11 +1009,11 @@ mod tests {
             jd3_total
         );
 
-        // Test date too early (before Oct 10, 1582)
+        // Test date too early (before Oct 15, 1582)
         let datetime4 = DateTime {
             year: 1582,
             month: 10,
-            day: 9,
+            day: 14,
             hour: 12,
             minute: 0,
             second: 0.0,
@@ -758,30 +1023,15 @@ mod tests {
         let result = utc2jday(&datetime4);
         assert!(
             result.is_err(),
-            "Should return error for date before Oct 10, 1582"
+            "Should return error for date before Oct 15, 1582"
         );
         assert_eq!(result.unwrap_err(), DateError::DateTooEarly);
-
-        // Test non-UTC datetime
-        let datetime5 = DateTime {
-            year: 1990,
-            month: 10,
-            day: 9,
-            hour: 12,
-            minute: 0,
-            second: 0.0,
-            timezone: Timezone::UT1,
-        };
-
-        let result = utc2jday(&datetime5);
-        assert!(result.is_err(), "Should return error for non-UTC date");
-        assert_eq!(result.unwrap_err(), DateError::DateNotUTC);
     }
 
     /// Convert known UTC datetimes to Modified Julian dates
     ///
-    /// Covers a 20th century date, a 21st century date, the year 2000, a date
-    /// before Gregorian adoption, and a non-UTC timezone.
+    /// Covers a 20th century date, a 21st century date, the year 2000, the
+    /// first Gregorian day and the day before it.
     ///
     /// # Panics
     /// * If a conversion misses the expected Modified Julian date or the expected error
@@ -850,11 +1100,11 @@ mod tests {
             mjd3_total
         );
 
-        // Test date too early (before Oct 10, 1582)
+        // Test date too early (before Oct 15, 1582)
         let datetime4 = DateTime {
             year: 1582,
             month: 10,
-            day: 9,
+            day: 14,
             hour: 12,
             minute: 0,
             second: 0.0,
@@ -863,24 +1113,18 @@ mod tests {
         let result = utc2mjday(&datetime4);
         assert!(
             result.is_err(),
-            "Should return error for date before Oct 10, 1582"
+            "Should return error for date before Oct 15, 1582"
         );
         assert_eq!(result.unwrap_err(), DateError::DateTooEarly);
 
-        // Test non-UTC datetime
+        // The first Gregorian day converts: 1582-10-15 is MJD -100840
         let datetime5 = DateTime {
-            year: 1990,
-            month: 10,
-            day: 9,
-            hour: 12,
-            minute: 0,
-            second: 0.0,
-            timezone: Timezone::UT1,
+            day: 15,
+            ..datetime4
         };
-
-        let result = utc2mjday(&datetime5);
-        assert!(result.is_err(), "Should return error for non-UTC date");
-        assert_eq!(result.unwrap_err(), DateError::DateNotUTC);
+        let (mjd5, mjdfrac5) = utc2mjday(&datetime5).expect("first Gregorian day is valid");
+        assert_eq!(mjd5, -100840.0);
+        assert_eq!(mjdfrac5, 0.5);
     }
 
     /// Convert a year and day-of-year into a UTC datetime

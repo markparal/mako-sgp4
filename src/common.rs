@@ -4,11 +4,12 @@
 // ------------------
 // External Libraries
 // ------------------
-use std::f64::consts::PI;
+use core::f64::consts::PI;
 
 // ------------------
 // Internal Libraries
 // ------------------
+use crate::math::{powi, sqrt};
 
 // -------
 // Structs
@@ -31,7 +32,7 @@ use std::f64::consts::PI;
 ///
 /// # References
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Wgs {
     /// Earth's standard gravitational parameter \[km^3/s^2\]
     pub mu: f64,
@@ -72,39 +73,21 @@ pub struct Wgs {
 ///
 /// // Define a TEME state (position in km, velocity in km/s)
 /// let state = StateVector {
-///     r_x: 1.0,
-///     r_y: 0.0,
-///     r_z: 0.0,
-///     v_x: 0.0,
-///     v_y: 7.5,
-///     v_z: 0.0,
+///     position_km: [1.0, 0.0, 0.0],
+///     velocity_km_per_s: [0.0, 7.5, 0.0],
 ///     coordinate_frame: CoordinateFrame::TEME,
 /// };
 ///
 /// // Assert the frame used by SGP4
 /// assert_eq!(state.coordinate_frame, CoordinateFrame::TEME);
 /// ```
-///
-/// # References
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct StateVector {
-    /// Position X component \[km\]
-    pub r_x: f64,
+    /// Position \[x, y, z\] \[km\]
+    pub position_km: [f64; 3],
 
-    /// Position Y component \[km\]
-    pub r_y: f64,
-
-    /// Position Z component \[km\]
-    pub r_z: f64,
-
-    /// Velocity X component \[km/s\]
-    pub v_x: f64,
-
-    /// Velocity Y component \[km/s\]
-    pub v_y: f64,
-
-    /// Velocity Z component \[km/s\]
-    pub v_z: f64,
+    /// Velocity \[x, y, z\] \[km/s\]
+    pub velocity_km_per_s: [f64; 3],
 
     /// Coordinate frame of the state vector
     pub coordinate_frame: CoordinateFrame,
@@ -122,22 +105,16 @@ pub struct StateVector {
 /// ```rust
 /// use mako_sgp4::common::CoordinateFrame;
 ///
-/// // SGP4 state vectors are TEME; J2000 is the enum default
-/// let frame_teme = CoordinateFrame::TEME;
-/// let frame_j2000 = CoordinateFrame::J2000;
+/// // SGP4 state vectors are TEME, which is also the enum default
+/// let frame = CoordinateFrame::TEME;
 ///
-/// assert_eq!(frame_j2000, CoordinateFrame::default());
-/// assert_ne!(frame_teme, frame_j2000);
+/// assert_eq!(frame, CoordinateFrame::default());
 /// ```
-///
-/// # References
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoordinateFrame {
-    /// J2000, an Earth-centered inertial (ECI) coordinate frame
-    #[default]
-    J2000,
-
     /// True Equator Mean Equinox (TEME), an Earth-centered inertial (ECI) coordinate frame
+    #[default]
     TEME,
 }
 
@@ -238,7 +215,7 @@ pub const WGS84: Wgs = Wgs {
 ///
 /// # Examples
 /// ```rust
-/// use std::f64::consts::PI;
+/// use core::f64::consts::PI;
 /// use mako_sgp4::common::deg2rad;
 ///
 /// // Define a right angle in degrees
@@ -251,7 +228,6 @@ pub const WGS84: Wgs = Wgs {
 /// assert!((theta_rad - PI / 2.0).abs() < 1e-12);
 /// ```
 pub fn deg2rad(theta: f64) -> f64 {
-    // Convert to radians
     PI / 180. * theta
 }
 
@@ -280,8 +256,7 @@ pub fn deg2rad(theta: f64) -> f64 {
 /// # References
 /// - [Revisiting Spacetrack Report #3: Rev 3 by Vallado et al](https://celestrak.org/publications/AIAA/2006-6753/AIAA-2006-6753-Rev3.pdf)
 pub fn calc_period(a: f64, mu: f64) -> f64 {
-    // Calculate time period in minutes
-    2. * PI * (a.powi(3) / mu).sqrt() / 60.
+    2. * PI * sqrt(powi(a, 3) / mu) / 60.
 }
 
 // ----------

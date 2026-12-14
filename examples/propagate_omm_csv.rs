@@ -3,7 +3,7 @@
 // ------------------
 // External Libraries
 // ------------------
-use std::env;
+use std::{env, fs};
 
 // ------------------
 // Internal Libraries
@@ -48,19 +48,16 @@ fn main() {
     // Import the OMM-CSV file into an SGP4 propagator. Returns a vector of SGP4 propagators
     let omm_sgp4s = from_omm_csv_file(path_str).unwrap();
 
+    // Remove the temporary file
+    fs::remove_file(&path).unwrap();
+
     // Propagate the OMM-CSV propagator to the epoch time. Returns a StateVector struct
     let state = sgp4_prop_delta(&omm_sgp4s[0], 0.0).unwrap();
 
     // Print the result in TEME coordinates
     println!(
-        "{}\nr_TEME = [{:.3}, {:.3}, {:.3}] km\nv_TEME = [{:.3}, {:.3}, {:.3}] km/s",
-        omm_sgp4s[0].gp.common_name,
-        state.r_x,
-        state.r_y,
-        state.r_z,
-        state.v_x,
-        state.v_y,
-        state.v_z
+        "{}\nr_TEME = {:.3?} km\nv_TEME = {:.3?} km/s",
+        omm_sgp4s[0].gp.common_name, state.position_km, state.velocity_km_per_s
     );
 }
 
