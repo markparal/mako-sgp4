@@ -5,7 +5,7 @@ All notable changes to mako-sgp4 are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 version bump may break the API; breaking changes are marked **Breaking**.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-13
 
 ### Added
 - GP element set fitting: `fit_gp` fits a GP element set to timestamped TEME
@@ -113,7 +113,7 @@ version bump may break the API; breaking changes are marked **Breaking**.
   `json` and `csv` features.
 - WGS-72 and WGS-84 Earth models, and UTC to Julian date conversions.
 
-[0.4.0]: https://github.com/markparal/mako-sgp4/compare/v0.3.0...HEAD
+[0.4.0]: https://github.com/markparal/mako-sgp4/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/markparal/mako-sgp4/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/markparal/mako-sgp4/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/markparal/mako-sgp4/releases/tag/v0.1.0
