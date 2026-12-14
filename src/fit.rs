@@ -1215,8 +1215,9 @@ const SECONDS_PER_MINUTE: f64 = 60.0;
 ///
 /// The loop has converged when the SGP4 state at the epoch matches the target
 /// to within this in position and [`FIXED_POINT_TOL_VELOCITY`] in velocity.
-/// 10 micrometers, a few hundred times the roundoff of a GEO position, so the
-/// loop's own error is negligible against everything the fit later resolves.
+/// 10 micrometers, about a thousand times the roundoff of a GEO position, so
+/// the loop's own error is negligible against everything the fit later
+/// resolves.
 const FIXED_POINT_TOL_POSITION: f64 = 1e-8;
 
 /// Velocity tolerance of the fixed-point loop \[km/s\]
@@ -2017,9 +2018,9 @@ fn checked_noise_factor<const N: usize>(cov: &[[f64; N]; N]) -> Option<[[f64; N]
 /// Noise factor of one observation
 ///
 /// Eqs. (9.3.1)-(9.3.3) of the math spec: L_j with L_j*L_j^T = R_j and
-/// R_j = R_sensor,j + sigma_model^2 * M_j, where M_j = diag(I3, n0^2 * I3) for
-/// a state and I3 for a position, and R_sensor,j = F*F^T from
-/// [`checked_noise_factor`]. The velocity term n0 * sigma_model keeps position
+/// R_j = R_sensor,j + sigma_model^2 * M_j, where M_j = diag(I3, (n0 / 60)^2 * I3)
+/// for a state and I3 for a position, and R_sensor,j = F*F^T from
+/// [`checked_noise_factor`]. The velocity term (n0 / 60) * sigma_model keeps position
 /// and velocity weights consistent in every orbit regime, because a position
 /// error sigma on an orbit goes with about n * sigma of velocity error.
 ///
